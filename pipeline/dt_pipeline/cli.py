@@ -98,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--blur-skip", type=float, default=0.6, help="skip frames below this x running-median sharpness")
     s.add_argument("--cpu", action="store_true", help="CPU path (no PyTorch)")
     s.add_argument("--no-exposure", action="store_true", help="no per-frame exposure compensation")
+    s.add_argument("--no-align", action="store_true", help="keep the trajectory's camera poses (no per-frame alignment)")
 
     s = sub.add_parser("texture", help="image-textured mesh from mesh.ply -> products/textured/mesh.obj")
     s.add_argument("session")
@@ -106,6 +107,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--sharpen", type=float, default=4.0, help="how strongly the best view wins")
     s.add_argument("--no-exposure", action="store_true")
     s.add_argument("--holdout", type=int, default=0, help="never use every Nth frame (for scoring)")
+    s.add_argument("--method", choices=["best", "blend"], default="best",
+                   help="best = each triangle from its best few views (sharp); blend = weighted blend of all views")
+    s.add_argument("--no-align", action="store_true", help="keep the trajectory's camera poses (no per-frame alignment)")
 
     s = sub.add_parser("extrinsic", help="target-free LiDAR->camera refinement from zed.svo2 (photometric)")
     s.add_argument("session")
@@ -159,10 +163,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(steps.diff(Session(a.ref), Session(a.session), a.voxel, a.m3c2), indent=2))
     elif a.cmd == "colorize":
         steps.colorize(Session(a.session), a.image_topic, a.info_topic, a.every, a.max_depth, a.source,
-                       a.svo_scale, a.blur_skip, use_gpu=not a.cpu, exposure=not a.no_exposure)
+                       a.svo_scale, a.blur_skip, use_gpu=not a.cpu, exposure=not a.no_exposure,
+                       align=not a.no_align)
     elif a.cmd == "texture":
         print(steps.texture(Session(a.session), source=a.source, cell=a.cell, sharpen=a.sharpen,
-                            exposure=not a.no_exposure, holdout=a.holdout))
+                            exposure=not a.no_exposure, holdout=a.holdout, method=a.method,
+                            align=not a.no_align))
     elif a.cmd == "extrinsic":
         print(json.dumps(steps.extrinsic(Session(a.session), a.frames, apply=a.apply), indent=2))
     elif a.cmd == "mesh":

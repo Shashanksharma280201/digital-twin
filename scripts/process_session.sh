@@ -4,8 +4,9 @@
 #   refine   keyframe pose graph with checked loop closures
 #   fuse     voxel map + TSDF mesh in one GPU pass (operator/rig zone removed, fragments dropped)
 #   colour   map points and mesh vertices from the camera (SVO2, else bag images): keyframes,
-#            exposure compensation, best views
-#   texture  image-textured mesh from the best views (products/textured/mesh.obj)
+#            per-frame camera alignment, joint exposure / white balance, best views
+#   texture  image-textured mesh: each triangle from its best few aligned views, seams levelled
+#            (products/textured/mesh.obj)
 #   report   quality numbers + plots
 # Prints the time of each step.
 #

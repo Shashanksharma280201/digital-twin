@@ -7,19 +7,19 @@
   averaging those frames washes colours out. Each frame's gain is estimated against the colours
   already accumulated for the points it sees (median brightness ratio) and divided out.
 * Best views win: weight = (sharpness x centrality / depth^2) ** sharpen.
+* Optional (``colour_frames(align=True, joint_gains=True)``, the default in ``dtp colorize``): each
+  keyframe's pose is refined photometrically and exposure / white balance are solved over all
+  keyframes together first (``viewalign``).
 """
 
 from __future__ import annotations
 
 import logging
-from collections import deque
 
 import numpy as np
 import torch
-from scipy.spatial.transform import Rotation
 
 from . import gpu
-from .colmap import sharpness
 from .geometry import Trajectory
 
 log = logging.getLogger("dtp")
@@ -73,40 +73,37 @@ class GpuColourer:
 
 def colour_frames(colourer: GpuColourer, frames, tr: Trajectory, T_lidar_optical: np.ndarray,
                   time_offset: float = 0.0, min_move: float = 0.05, min_turn: float = 4.0,
-                  blur_skip: float = 0.6, holdout: int = 0) -> dict:
+                  blur_skip: float = 0.6, holdout: int = 0, align: bool = False, joint_gains: bool = False) -> dict:
     """Feed ``(stamp, bgr)`` frames through keyframe selection and blur rejection.
 
     ``bgr`` may be a zero-argument callable, so frames that are skipped are never copied out.
     ``holdout``: frames whose stream index divides by this are never used, to score against them.
+    ``align``: refine every keyframe's pose photometrically first (``viewalign.align_keyframes``).
+    ``joint_gains``: per-frame, per-channel gains solved over all keyframes together instead of the
+    frame-by-frame exposure estimate. Either option keeps the keyframes in memory.
     """
-    last = None
-    recent = deque(maxlen=31)
-    stats = {"frames": 0, "used": 0, "blurred": 0, "still": 0}
-    for i, (stamp, bgr) in enumerate(frames):
-        stats["frames"] += 1
-        if holdout and i % holdout == 0:
-            continue
-        t = stamp + time_offset
-        if not tr.covers(np.array([t]))[0]:
-            continue
-        T_wc = tr.interpolate(t)[0] @ T_lidar_optical
-        if last is not None:
-            moved = np.linalg.norm(T_wc[:3, 3] - last[:3, 3])
-            turned = np.degrees(Rotation.from_matrix(last[:3, :3].T @ T_wc[:3, :3]).magnitude())
-            if moved < min_move and turned < min_turn:
-                stats["still"] += 1
-                continue
-        if callable(bgr):
-            bgr = bgr()
-        sh = sharpness(bgr)
-        recent.append(sh)
-        med = float(np.median(recent))
-        if len(recent) > 5 and sh < blur_skip * med:
-            stats["blurred"] += 1
-            continue
-        colourer.add(bgr, T_wc, float(np.clip(sh / max(med, 1e-6), 0.3, 2.0)))
-        last = T_wc
-        stats["used"] += 1
-    g = np.asarray(colourer.gains) if colourer.gains else np.ones(1)
-    stats["exposure_gain_p5_p95"] = [round(float(np.percentile(g, 5)), 2), round(float(np.percentile(g, 95)), 2)]
+    from .viewalign import align_keyframes, gain_stats, select_keyframes, solve_gains
+
+    stats: dict = {}
+    keyframes = select_keyframes(frames, tr, T_lidar_optical, time_offset, min_move, min_turn, blur_skip,
+                                 holdout, stats)
+    if not (align or joint_gains):
+        for f in keyframes:
+            colourer.add(f.bgr, f.T_wc, f.sharp)
+        g = np.asarray(colourer.gains) if colourer.gains else np.ones(1)
+        stats["exposure_gain_p5_p95"] = [round(float(np.percentile(g, 5)), 2), round(float(np.percentile(g, 95)), 2)]
+        return stats
+    kf = list(keyframes)
+    if align:
+        kf, stats["align"] = align_keyframes(colourer.xyz, kf, colourer.K, colourer.max_depth)
+    if not joint_gains:
+        for f in kf:
+            colourer.add(f.bgr, f.T_wc, f.sharp)
+        return stats
+    gains = solve_gains(colourer.xyz, kf, colourer.K, colourer.max_depth)
+    colourer.exposure = False
+    for f, g in zip(kf, gains):
+        img = (torch.as_tensor(f.bgr, device=colourer.dev).float() / g.flip(0)).clamp(0, 255)  # gains are RGB
+        colourer.add(img, f.T_wc, f.sharp)
+    stats |= gain_stats(gains)
     return stats

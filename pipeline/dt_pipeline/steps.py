@@ -315,8 +315,12 @@ def diff(ref: Session, cur: Session, voxel: float = 0.05, use_m3c2: bool = False
 
 def colorize(session: Session, image_topic: str = IMAGE_TOPIC, info_topic: str = CAMERA_INFO_TOPIC,
              every: int = 1, max_depth: float = 15.0, source: str = "auto", svo_scale: float = 0.5,
-             blur_skip: float = 0.6, sharpen: float = 2.0, use_gpu: bool = True, exposure: bool = True) -> Path:
+             blur_skip: float = 0.6, sharpen: float = 2.0, use_gpu: bool = True, exposure: bool = True,
+             align: bool = True) -> Path:
     """LiDAR map (+ mesh) + camera -> true-colour map (products/map_rgb.laz) and coloured mesh.ply.
+
+    ``align`` (GPU path): refine every keyframe's camera pose photometrically and solve exposure /
+    white balance over all keyframes together (``viewalign``) before colouring.
 
     ``source``: ``svo`` (the session's zed.svo2, every frame), ``bag`` (the image topic) or ``auto``
     (svo when present). GPU path (PyTorch): keyframes by camera motion, exposure compensation,
@@ -353,7 +357,8 @@ def colorize(session: Session, image_topic: str = IMAGE_TOPIC, info_topic: str =
             m = o3d.io.read_triangle_mesh(str(mesh_path)) if mesh_path.exists() else None
             verts = np.asarray(m.vertices) if m is not None else np.empty((0, 3))
             col = GpuColourer(np.concatenate([xyz, verts]), K, max_depth, sharpen=3.0, exposure=exposure)
-            stats = colour_frames(col, frames, tr, T_lo, rig.camera_time_offset, blur_skip=blur_skip)
+            stats = colour_frames(col, frames, tr, T_lo, rig.camera_time_offset, blur_skip=blur_skip,
+                                  align=align, joint_gains=align and exposure)
             rgb_all, seen_all = col.result()
             rgb, seen = rgb_all[:len(xyz)], seen_all[:len(xyz)]
             if m is not None:
@@ -389,8 +394,13 @@ def colorize(session: Session, image_topic: str = IMAGE_TOPIC, info_topic: str =
 def texture(session: Session, image_topic: str = IMAGE_TOPIC, info_topic: str = CAMERA_INFO_TOPIC,
             source: str = "auto", svo_scale: float = 1.0, cell: int = 7, max_depth: float = 15.0,
             sharpen: float = 4.0, min_move: float = 0.1, min_turn: float = 8.0, blur_skip: float = 0.6,
-            exposure: bool = True, holdout: int = 0) -> Path:
-    """Image-textured mesh from mesh.ply and the camera -> products/textured/mesh.obj (+ .mtl, .png)."""
+            exposure: bool = True, holdout: int = 0, method: str = "best", align: bool = True) -> Path:
+    """Image-textured mesh from mesh.ply and the camera -> products/textured/mesh.obj (+ .mtl, .png).
+
+    ``method``: ``best`` colours each triangle from its best few views (``bestview``; sharp), ``blend``
+    from a weighted blend of all views (``GpuColourer``; soft but forgiving). ``align`` refines every
+    keyframe's camera pose photometrically first (``viewalign``). ``best`` always uses joint gains.
+    """
     from contextlib import ExitStack
 
     import open3d as o3d
@@ -417,9 +427,32 @@ def texture(session: Session, image_topic: str = IMAGE_TOPIC, info_topic: str = 
             bag = stack.enter_context(Bag(session.bag))
             K, frames = bag.camera_info(info_topic).K, bag.images(image_topic, lazy=True)
         col = GpuColourer(xyz, K, max_depth, sharpen=sharpen, exposure=exposure)
-        stats = colour_frames(col, frames, tr, rig.lidar_to_optical, rig.camera_time_offset, min_move, min_turn,
-                              blur_skip, holdout)
-    rgb, seen = col.result()
+        if method == "blend":
+            stats = colour_frames(col, frames, tr, rig.lidar_to_optical, rig.camera_time_offset, min_move,
+                                  min_turn, blur_skip, holdout, align=align, joint_gains=align and exposure)
+            rgb, seen = col.result()
+        elif method == "best":
+            from . import bestview
+            from .viewalign import align_keyframes, gain_stats, select_keyframes, solve_gains
+
+            stats = {}
+            kf = list(select_keyframes(frames, tr, rig.lidar_to_optical, rig.camera_time_offset, min_move,
+                                       min_turn, blur_skip, holdout, stats))
+            if align:
+                kf, stats["align"] = align_keyframes(col.xyz, kf, K, max_depth)
+            import torch
+
+            gains = solve_gains(col.xyz, kf, K, max_depth) if exposure else torch.ones((len(kf), 3), device=col.dev)
+            stats |= gain_stats(gains)
+            del col
+            m.compute_triangle_normals()
+            _, bary = texture_mod.texel_barycentrics(cell)
+            rgb, seen, more = bestview.best_view_colours(verts, faces, np.asarray(m.triangle_normals), xyz, bary,
+                                                         kf, gains, K, max_depth)
+            stats |= more
+            del kf
+        else:
+            raise ValueError(f"unknown texture method {method!r}")
     atlas = texture_mod.fill_atlas(side, flat, rgb, seen)
     out = session.products / "textured"
     out.mkdir(exist_ok=True)
@@ -428,7 +461,8 @@ def texture(session: Session, image_topic: str = IMAGE_TOPIC, info_topic: str = 
     m.textures = [o3d.geometry.Image(atlas)]
     path = out / "mesh.obj"
     o3d.io.write_triangle_mesh(str(path), m, write_vertex_colors=False)
-    stats |= {"texels": len(xyz), "atlas": side, "texels_seen_pct": round(100 * float(seen.mean()), 1)}
+    stats |= {"method": method, "aligned": align, "texels": len(xyz), "atlas": side,
+              "texels_seen_pct": round(100 * float(seen.mean()), 1)}
     (out / "texture.json").write_text(json.dumps(stats, indent=2))
     log.info("texture: %s -> %s", stats, path)
     return path
