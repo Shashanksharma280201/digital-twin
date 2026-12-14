@@ -313,6 +313,15 @@ def diff(ref: Session, cur: Session, voxel: float = 0.05, use_m3c2: bool = False
     return summary
 
 
+def _align_cache(session: Session) -> dict:
+    """Where the camera alignment is saved, and what it must match to be reused."""
+    from .viewalign import alignment_key
+
+    rig = session.rig
+    return {"align_cache": session.products / "camera_align.npz",
+            "align_key": alignment_key(session.traj_path, rig.lidar_to_optical, rig.camera_time_offset)}
+
+
 def colorize(session: Session, image_topic: str = IMAGE_TOPIC, info_topic: str = CAMERA_INFO_TOPIC,
              every: int = 1, max_depth: float = 15.0, source: str = "auto", svo_scale: float = 0.5,
              blur_skip: float = 0.6, sharpen: float = 2.0, use_gpu: bool = True, exposure: bool = True,
@@ -320,7 +329,8 @@ def colorize(session: Session, image_topic: str = IMAGE_TOPIC, info_topic: str =
     """LiDAR map (+ mesh) + camera -> true-colour map (products/map_rgb.laz) and coloured mesh.ply.
 
     ``align`` (GPU path): refine every keyframe's camera pose photometrically and solve exposure /
-    white balance over all keyframes together (``viewalign``) before colouring.
+    white balance over all keyframes together (``viewalign``) before colouring. The alignment saved
+    by ``dtp texture`` (products/camera_align.npz) is reused when it matches this trajectory.
 
     ``source``: ``svo`` (the session's zed.svo2, every frame), ``bag`` (the image topic) or ``auto``
     (svo when present). GPU path (PyTorch): keyframes by camera motion, exposure compensation,
@@ -358,7 +368,7 @@ def colorize(session: Session, image_topic: str = IMAGE_TOPIC, info_topic: str =
             verts = np.asarray(m.vertices) if m is not None else np.empty((0, 3))
             col = GpuColourer(np.concatenate([xyz, verts]), K, max_depth, sharpen=3.0, exposure=exposure)
             stats = colour_frames(col, frames, tr, T_lo, rig.camera_time_offset, blur_skip=blur_skip,
-                                  align=align, joint_gains=align and exposure)
+                                  align=align, joint_gains=align and exposure, **_align_cache(session))
             rgb_all, seen_all = col.result()
             rgb, seen = rgb_all[:len(xyz)], seen_all[:len(xyz)]
             if m is not None:
@@ -399,7 +409,9 @@ def texture(session: Session, image_topic: str = IMAGE_TOPIC, info_topic: str = 
 
     ``method``: ``best`` colours each triangle from its best few views (``bestview``; sharp), ``blend``
     from a weighted blend of all views (``GpuColourer``; soft but forgiving). ``align`` refines every
-    keyframe's camera pose photometrically first (``viewalign``). ``best`` always uses joint gains.
+    keyframe's camera pose photometrically first (``viewalign``) and saves the corrections to
+    products/camera_align.npz for ``dtp colorize`` (not with ``holdout``, which scores against
+    frames a normal run uses). ``best`` always uses joint gains.
     """
     from contextlib import ExitStack
 
@@ -429,17 +441,20 @@ def texture(session: Session, image_topic: str = IMAGE_TOPIC, info_topic: str = 
         col = GpuColourer(xyz, K, max_depth, sharpen=sharpen, exposure=exposure)
         if method == "blend":
             stats = colour_frames(col, frames, tr, rig.lidar_to_optical, rig.camera_time_offset, min_move,
-                                  min_turn, blur_skip, holdout, align=align, joint_gains=align and exposure)
+                                  min_turn, blur_skip, holdout, align=align, joint_gains=align and exposure,
+                                  **(_align_cache(session) if not holdout else {}))
             rgb, seen = col.result()
         elif method == "best":
             from . import bestview
-            from .viewalign import align_keyframes, gain_stats, select_keyframes, solve_gains
+            from .viewalign import align_with_cache, gain_stats, select_keyframes, solve_gains
 
             stats = {}
             kf = list(select_keyframes(frames, tr, rig.lidar_to_optical, rig.camera_time_offset, min_move,
                                        min_turn, blur_skip, holdout, stats))
             if align:
-                kf, stats["align"] = align_keyframes(col.xyz, kf, K, max_depth)
+                c = _align_cache(session) if not holdout else {}
+                kf, stats["align"] = align_with_cache(col.xyz, kf, K, max_depth, c.get("align_cache"),
+                                                      c.get("align_key", ""), min_move, min_turn)
             import torch
 
             gains = solve_gains(col.xyz, kf, K, max_depth) if exposure else torch.ones((len(kf), 3), device=col.dev)

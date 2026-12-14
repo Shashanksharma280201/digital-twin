@@ -9,6 +9,10 @@ surface at slightly different pixels in each frame, so blended colour is soft an
   (coarse-to-fine, L-BFGS, Huber loss, brightness gain/offset per frame) that brings the image onto
   the model. Two rounds. Corrections larger than ``rot_lim_deg`` / ``trans_lim_m`` or that do not
   lower the cost are rejected and the frame keeps its pose.
+* ``align_with_cache``: the corrections are saved per keyframe time (products/camera_align.npz), so
+  ``dtp texture`` and ``dtp colorize`` align once between them. Frames between aligned keyframes
+  get the time-interpolated correction of their neighbours; without a saved alignment only a
+  sparser set (every ``min_move`` m / ``min_turn`` deg) is aligned and the rest interpolated.
 * ``solve_gains``: one gain per frame and colour channel, solved for all frames together
   (observed = gain[frame] * colour[point], robust alternating means in log space). Unlike the
   frame-by-frame estimate it cannot drift, and it also removes white-balance changes.
@@ -16,14 +20,16 @@ surface at slightly different pixels in each frame, so blended colour is soft an
 
 from __future__ import annotations
 
+import hashlib
 import logging
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 
 import numpy as np
 import torch
 import torch.nn.functional as Fn
-from scipy.spatial.transform import Rotation
+from scipy.spatial.transform import Rotation, Slerp
 
 from . import gpu
 from .colmap import sharpness
@@ -39,6 +45,7 @@ class Keyframe:
     bgr: np.ndarray  # uint8 HxWx3
     T_wc: np.ndarray  # world <- camera (OpenCV optical)
     sharp: float  # sharpness relative to the running median (0.3 .. 2)
+    stamp: float = float("nan")  # camera time on the trajectory clock (offset applied)
 
 
 def select_keyframes(frames, tr, T_lidar_optical, time_offset=0.0, min_move=0.05, min_turn=4.0,
@@ -72,7 +79,7 @@ def select_keyframes(frames, tr, T_lidar_optical, time_offset=0.0, min_move=0.05
             continue
         last = T_wc
         stats["used"] += 1
-        yield Keyframe(bgr, T_wc, float(np.clip(sh / max(med, 1e-6), 0.3, 2.0)))
+        yield Keyframe(bgr, T_wc, float(np.clip(sh / max(med, 1e-6), 0.3, 2.0)), t)
 
 
 def grey(bgr: np.ndarray, dev) -> torch.Tensor:
@@ -192,7 +199,7 @@ def align_keyframes(xyz: torch.Tensor, kf: list[Keyframe], K: np.ndarray, max_de
             T_new, rep = refine_frame(pts[vis], val[vis], grey(f.bgr, dev), f.T_wc, K)
             if rep is not None:
                 rots.append(rep["rot_deg"])
-                kf[j] = Keyframe(f.bgr, T_new, f.sharp)
+                kf[j] = replace(f, T_wc=T_new)
         r = np.array([Rotation.from_matrix(f.T_wc[:3, :3] @ T[:3, :3].T).as_rotvec() for f, T in zip(kf, old)])
         t = np.array([f.T_wc[:3, 3] - T[:3, 3] for f, T in zip(kf, old)])
         r_med, t_med = np.median(r, 0), np.median(t, 0)
@@ -201,7 +208,7 @@ def align_keyframes(xyz: torch.Tensor, kf: list[Keyframe], K: np.ndarray, max_de
             T = f.T_wc.copy()
             T[:3, :3] = undo @ T[:3, :3]
             T[:3, 3] -= t_med
-            kf[j] = Keyframe(f.bgr, T, f.sharp)
+            kf[j] = replace(f, T_wc=T)
         report[f"round{rnd}"] = {"moved": len(rots), "of": len(kf),
                                  "rot_deg_median": round(float(np.median(rots)), 2) if rots else 0.0,
                                  "rot_deg_p90": round(float(np.percentile(rots, 90)), 2) if rots else 0.0,
@@ -209,6 +216,87 @@ def align_keyframes(xyz: torch.Tensor, kf: list[Keyframe], K: np.ndarray, max_de
                                  "common_removed_mm": round(float(1000 * np.linalg.norm(t_med)), 1)}
     log.info("align: %s", report)
     return kf, report
+
+
+def thin(kf: list[Keyframe], min_move: float, min_turn: float) -> list[int]:
+    """Indices of a sparser keyframe set: each moved >= ``min_move`` m or turned >= ``min_turn`` deg."""
+    keep, last = [], None
+    for i, f in enumerate(kf):
+        if last is not None:
+            moved = np.linalg.norm(f.T_wc[:3, 3] - last[:3, 3])
+            turned = np.degrees(Rotation.from_matrix(last[:3, :3].T @ f.T_wc[:3, :3]).magnitude())
+            if moved < min_move and turned < min_turn:
+                continue
+        keep.append(i)
+        last = f.T_wc
+    return keep
+
+
+def corrections(before: list[Keyframe], after: list[Keyframe]) -> tuple[np.ndarray, np.ndarray]:
+    """Keyframe times and camera-frame corrections ``D`` (n,4,4): ``T_after = T_before @ D``."""
+    stamps = np.array([f.stamp for f in before])
+    D = np.stack([np.linalg.inv(b.T_wc) @ a.T_wc for b, a in zip(before, after)])
+    return stamps, D
+
+
+def apply_corrections(kf: list[Keyframe], stamps: np.ndarray, D: np.ndarray) -> list[Keyframe]:
+    """Each keyframe gets the correction interpolated at its time (Slerp; nearest beyond the ends)."""
+    order = np.argsort(stamps, kind="stable")
+    stamps, D = stamps[order], D[order]
+    uniq = np.concatenate([[True], np.diff(stamps) > 0])
+    stamps, D = stamps[uniq], D[uniq]
+    t = np.clip([f.stamp for f in kf], stamps[0], stamps[-1])
+    if len(stamps) == 1:
+        R = np.repeat(D[:1, :3, :3], len(kf), 0)
+        tr = np.repeat(D[:1, :3, 3], len(kf), 0)
+    else:
+        R = Slerp(stamps, Rotation.from_matrix(D[:, :3, :3]))(t).as_matrix()
+        tr = np.stack([np.interp(t, stamps, D[:, k, 3]) for k in range(3)], 1)
+    out = []
+    for f, r, x in zip(kf, R, tr):
+        d = np.eye(4)
+        d[:3, :3], d[:3, 3] = r, x
+        out.append(replace(f, T_wc=f.T_wc @ d))
+    return out
+
+
+def alignment_key(traj_path: Path, T_lidar_optical: np.ndarray, time_offset: float) -> str:
+    """What a saved alignment depends on: the trajectory file, the camera mount and the clock offset."""
+    h = hashlib.sha1(Path(traj_path).read_bytes())
+    h.update(np.round(np.asarray(T_lidar_optical, float), 9).tobytes())
+    h.update(repr(round(float(time_offset), 9)).encode())
+    return h.hexdigest()
+
+
+def align_with_cache(xyz: torch.Tensor, kf: list[Keyframe], K: np.ndarray, max_depth: float = 15.0,
+                     cache: Path | None = None, key: str = "", min_move: float = 0.1,
+                     min_turn: float = 8.0) -> tuple[list[Keyframe], dict]:
+    """Aligned keyframes, reusing ``cache`` when it was saved for the same ``key`` from images at
+    least as wide as these (a texture run at full size is reused by colorize at half size, not back).
+
+    Otherwise aligns a sparser subset (``thin``), interpolates its corrections onto all keyframes and,
+    with ``cache`` given, saves them there.
+    """
+    if not kf:
+        return kf, {}
+    if not np.isfinite([f.stamp for f in kf]).all():  # no times: nothing to interpolate by
+        return align_keyframes(xyz, kf, K, max_depth)
+    if cache is not None and Path(cache).exists():
+        with np.load(cache) as z:
+            if str(z["key"]) == key and int(z["width"]) >= kf[0].bgr.shape[1]:
+                log.info("align: reusing %s", cache)
+                return apply_corrections(kf, z["stamps"], z["D"]), {"reused": str(cache), "keyframes": len(z["stamps"])}
+    idx = thin(kf, min_move, min_turn)
+    sub = [kf[i] for i in idx]
+    done, report = align_keyframes(xyz, sub, K, max_depth)
+    stamps, D = corrections(sub, done)
+    if cache is not None:
+        np.savez(cache, stamps=stamps, D=D, key=np.array(key), width=np.array(kf[0].bgr.shape[1]))
+        report["saved"] = str(cache)
+    report["aligned_keyframes"] = len(sub)
+    if len(sub) == len(kf):
+        return done, report
+    return apply_corrections(kf, stamps, D), report
 
 
 def solve_gains(xyz: torch.Tensor, kf: list[Keyframe], K: np.ndarray, max_depth: float = 15.0,

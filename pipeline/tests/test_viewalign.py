@@ -1,9 +1,11 @@
 """Per-frame alignment, joint gains and best-view texturing on a synthetic patterned wall."""
+from dataclasses import replace
+
 import numpy as np
 import torch
 from scipy.spatial.transform import Rotation
 
-from dt_pipeline import bestview, texture
+from dt_pipeline import bestview, texture, viewalign
 from dt_pipeline.geometry import make_T
 from dt_pipeline.viewalign import Keyframe, align_keyframes, refine_frame, grey, solve_gains
 
@@ -129,3 +131,45 @@ def test_best_view_colours_are_sharp_and_ignore_a_one_view_occluder():
     assert np.median(err[seen]) < 4
     near_blob = (np.abs(xyz[:, 0]) < 0.12) & (np.abs(xyz[:, 1]) < 0.12)
     assert np.percentile(err[near_blob & seen], 95) < 15  # the blob's green is not in the texture
+
+
+def test_apply_corrections_interpolates_between_keyframe_times():
+    before = [Keyframe(None, turned(0, [0, 1, 0], [x, 0, 0]), 1.0, t) for x, t in [(0, 0.0), (1, 1.0)]]
+    after = [replace(before[0], T_wc=before[0].T_wc @ turned(1.0, [0, 1, 0])),
+             replace(before[1], T_wc=before[1].T_wc @ turned(3.0, [0, 1, 0], [0.01, 0, 0]))]
+    stamps, D = viewalign.corrections(before, after)
+    mid = Keyframe(None, turned(0, [0, 1, 0], [0.5, 0, 0]), 1.0, 0.5)
+    late = Keyframe(None, np.eye(4), 1.0, 5.0)  # past the last aligned time: its correction
+    out = viewalign.apply_corrections([mid, late] + before, stamps, D)
+    assert np.isclose(rot_err_deg(mid.T_wc, out[0].T_wc), 2.0, atol=1e-6)
+    assert np.allclose(np.linalg.inv(mid.T_wc) @ out[0].T_wc[:, 3], [0.005, 0, 0, 1], atol=1e-9)
+    assert np.isclose(rot_err_deg(late.T_wc, out[1].T_wc), 3.0, atol=1e-6)
+    assert all(np.allclose(o.T_wc, a.T_wc) for o, a in zip(out[2:], after))
+
+
+def test_thin_keeps_frames_that_moved_or_turned_enough():
+    kf = [Keyframe(None, turned(a, [0, 1, 0], [x, 0, 0]), 1.0, i) for i, (a, x) in
+          enumerate([(0, 0), (0, 0.05), (0, 0.11), (5, 0.12), (9, 0.12)])]
+    assert viewalign.thin(kf, 0.1, 8.0) == [0, 2, 4]
+
+
+def test_align_with_cache_saves_reuses_and_ignores_a_stale_file(tmp_path, monkeypatch):
+    kf = [Keyframe(np.zeros((H, W, 3), np.uint8), turned(0, [0, 1, 0], [0.2 * i, 0, 0]), 1.0, float(i))
+          for i in range(4)]
+    calls = []
+
+    def fake_align(xyz, sub, K, max_depth=15.0):
+        calls.append(len(sub))
+        return [replace(f, T_wc=f.T_wc @ turned(1.0, [1, 0, 0])) for f in sub], {}
+    monkeypatch.setattr(viewalign, "align_keyframes", fake_align)
+    cache = tmp_path / "camera_align.npz"
+    out, rep = viewalign.align_with_cache(None, kf, K, cache=cache, key="a")
+    assert calls == [4] and cache.exists() and "saved" in rep
+    out2, rep2 = viewalign.align_with_cache(None, kf, K, cache=cache, key="a")
+    assert calls == [4] and "reused" in rep2
+    assert all(np.allclose(a.T_wc, b.T_wc) for a, b in zip(out, out2))
+    viewalign.align_with_cache(None, kf, K, cache=cache, key="b")  # trajectory changed: align again
+    assert calls == [4, 4]
+    wide = [replace(f, bgr=np.zeros((H, 2 * W, 3), np.uint8)) for f in kf]
+    viewalign.align_with_cache(None, wide, K, cache=cache, key="b")  # saved from smaller images
+    assert calls == [4, 4, 4]

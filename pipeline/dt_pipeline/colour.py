@@ -73,7 +73,8 @@ class GpuColourer:
 
 def colour_frames(colourer: GpuColourer, frames, tr: Trajectory, T_lidar_optical: np.ndarray,
                   time_offset: float = 0.0, min_move: float = 0.05, min_turn: float = 4.0,
-                  blur_skip: float = 0.6, holdout: int = 0, align: bool = False, joint_gains: bool = False) -> dict:
+                  blur_skip: float = 0.6, holdout: int = 0, align: bool = False, joint_gains: bool = False,
+                  align_cache=None, align_key: str = "") -> dict:
     """Feed ``(stamp, bgr)`` frames through keyframe selection and blur rejection.
 
     ``bgr`` may be a zero-argument callable, so frames that are skipped are never copied out.
@@ -81,8 +82,9 @@ def colour_frames(colourer: GpuColourer, frames, tr: Trajectory, T_lidar_optical
     ``align``: refine every keyframe's pose photometrically first (``viewalign.align_keyframes``).
     ``joint_gains``: per-frame, per-channel gains solved over all keyframes together instead of the
     frame-by-frame exposure estimate. Either option keeps the keyframes in memory.
+    ``align_cache`` / ``align_key``: reuse or save the alignment (``viewalign.align_with_cache``).
     """
-    from .viewalign import align_keyframes, gain_stats, select_keyframes, solve_gains
+    from .viewalign import align_with_cache, gain_stats, select_keyframes, solve_gains
 
     stats: dict = {}
     keyframes = select_keyframes(frames, tr, T_lidar_optical, time_offset, min_move, min_turn, blur_skip,
@@ -95,7 +97,7 @@ def colour_frames(colourer: GpuColourer, frames, tr: Trajectory, T_lidar_optical
         return stats
     kf = list(keyframes)
     if align:
-        kf, stats["align"] = align_keyframes(colourer.xyz, kf, colourer.K, colourer.max_depth)
+        kf, stats["align"] = align_with_cache(colourer.xyz, kf, colourer.K, colourer.max_depth, align_cache, align_key)
     if not joint_gains:
         for f in kf:
             colourer.add(f.bgr, f.T_wc, f.sharp)

@@ -3,10 +3,11 @@
 #   ingest   read the bag once: scan cache + FAST-LIO trajectory (mixed pixels at edges dropped)
 #   refine   keyframe pose graph with checked loop closures
 #   fuse     voxel map + TSDF mesh in one GPU pass (operator/rig zone removed, fragments dropped)
-#   colour   map points and mesh vertices from the camera (SVO2, else bag images): keyframes,
-#            per-frame camera alignment, joint exposure / white balance, best views
-#   texture  image-textured mesh: each triangle from its best few aligned views, seams levelled
-#            (products/textured/mesh.obj)
+#   texture  image-textured mesh: keyframes, per-frame camera alignment (saved to
+#            products/camera_align.npz), joint exposure / white balance, each triangle from its
+#            best few aligned views, seams levelled (products/textured/mesh.obj)
+#   colour   map points and mesh vertices from the camera (SVO2, else bag images), reusing the
+#            texture step's camera alignment; best views weigh most
 #   report   quality numbers + plots
 # Prints the time of each step.
 #
@@ -78,7 +79,8 @@ if [ "$polish" -eq 1 ]; then
   run "polish (scans onto the surface)" dtp polish "$session"
   run "fuse again" dtp fuse "$session" --self-zone "$self_zone" "${mesh_flag[@]}"
 fi
-run "colour (GPU)" dtp colorize "$session"
+# texture first: it aligns the camera at full size and saves it; colour reuses that alignment
 [ "$texture" -eq 1 ] && run "texture (GPU)" dtp texture "$session"
+run "colour (GPU)" dtp colorize "$session"
 run "quality report" "$py" "${here}/analysis/map_quality.py" "$session"
 echo "total ${SECONDS} s -> ${session}/products"
