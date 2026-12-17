@@ -124,6 +124,35 @@ class VoxelMap:
         return (mean[:, :3].cpu().numpy(), mean[:, 3].float().cpu().numpy(), self.counts[keep].cpu().numpy())
 
 
+def tsdf_tiles(lo: np.ndarray, hi: np.ndarray, voxel: float, max_voxels: int = 150_000_000):
+    """Split the grid from ``lo`` to ``hi`` into x/y tiles of at most ``max_voxels`` -> [(lo, dims)].
+
+    Neighbouring tiles share one plane of voxels, so their meshes meet edge to edge (the vertices on
+    that plane come out twice and are welded). Every tile uses the same global voxel lattice.
+    """
+    dims = np.ceil((hi - lo) / voxel).astype(int) + 1
+    span = lambda n, k: -(-(n - 1) // k) + 1  # voxels per tile when n voxels are cut into k tiles
+    best = None  # fewest tiles first
+    for kx in range(1, dims[0]):
+        for ky in range(1, dims[1]):
+            if span(dims[0], kx) * span(dims[1], ky) * int(dims[2]) <= max_voxels:
+                if best is None or kx * ky < best[0] * best[1]:
+                    best = (kx, ky, span(dims[0], kx), span(dims[1], ky))
+                break
+    if best is None:
+        raise ValueError("tsdf: the area is too tall for the voxel budget")
+    kx, ky, tx, ty = best
+    out = []
+    for i in range(kx):
+        for j in range(ky):
+            a, b = i * (tx - 1), j * (ty - 1)
+            if a >= dims[0] - 1 or b >= dims[1] - 1:
+                continue
+            d = np.array([min(tx, dims[0] - a), min(ty, dims[1] - b), dims[2]])
+            out.append((lo + np.array([a, b, 0]) * voxel, d))
+    return out
+
+
 class Tsdf:
     """Dense truncated signed distance grid filled along LiDAR rays (VDBFusion-style).
 
@@ -131,9 +160,10 @@ class Tsdf:
     surface (towards the sensor), negative behind. Averaging many passes gives one surface.
     """
 
-    def __init__(self, lo: np.ndarray, hi: np.ndarray, voxel: float, trunc: float, dev: torch.device,
-                 max_voxels: int = 400_000_000):
-        dims = np.ceil((hi - lo) / voxel).astype(int) + 1
+    def __init__(self, lo: np.ndarray, hi: np.ndarray | None, voxel: float, trunc: float, dev: torch.device,
+                 max_voxels: int = 400_000_000, dims: np.ndarray | None = None):
+        """``dims`` given (a tile from ``tsdf_tiles``): exactly that grid from ``lo``, ``hi`` unused."""
+        dims = np.asarray(dims, int) if dims is not None else np.ceil((hi - lo) / voxel).astype(int) + 1
         while np.prod(dims.astype(np.int64)) > max_voxels:
             voxel *= 1.25
             dims = np.ceil((hi - lo) / voxel).astype(int) + 1
@@ -179,14 +209,13 @@ class Tsdf:
                         shifted = torch.zeros_like(ok)
                         shifted[:ok.shape[0] - dx, :ok.shape[1] - dy, :ok.shape[2] - dz] = ok[dx:, dy:, dz:]
                         cube &= shifted
-        mask = cube.cpu().numpy()
+        # skimage meshes the cube with corners i..i+1 when mask[i+1] is set (its far corner), so the
+        # per-cube mask goes in shifted by one; then exactly the fully observed cubes are meshed.
+        cube = cube.cpu().numpy()
+        mask = np.zeros_like(cube)
+        mask[1:, 1:, 1:] = cube[:-1, :-1, :-1]
         vol = field.cpu().numpy()
         verts, faces, _, _ = marching_cubes(vol, level=0.0, mask=mask, allow_degenerate=False)
-        # skimage's mask does not reliably skip cubes at the observed/unobserved border, so drop
-        # every triangle with a vertex whose cube has an under-observed corner.
-        base = np.clip(np.floor(verts).astype(np.int64), 0, np.asarray(mask.shape) - 1)
-        good_v = mask[base[:, 0], base[:, 1], base[:, 2]]
-        faces = faces[good_v[faces].all(1)]
         return verts * self.voxel + self.lo, faces
 
 
@@ -202,12 +231,55 @@ def project(xyz: torch.Tensor, T_world_cam: np.ndarray, K: np.ndarray):
     return u, v, z
 
 
+class MeshDepth:
+    """Depth images of a mesh, ray cast on the CPU (Embree) every ``step`` pixels.
+
+    A z-buffer made from the points themselves has gaps between them up close, and a camera sees
+    through those gaps onto the far side of a wall. The mesh has no gaps: with ``depth`` from here,
+    ``visible`` keeps only points no further than the first surface along their pixel's ray.
+    """
+
+    def __init__(self, verts: np.ndarray, faces: np.ndarray, step: int = 4):
+        import open3d as o3d
+
+        self.scene = o3d.t.geometry.RaycastingScene()
+        self.scene.add_triangles(o3d.core.Tensor(np.asarray(verts, np.float32)),
+                                 o3d.core.Tensor(np.asarray(faces, np.uint32)))
+        self.step = step
+        self._grid: dict = {}
+
+    def __call__(self, T_world_cam: np.ndarray, K: np.ndarray, w: int, h: int, dev) -> torch.Tensor:
+        """(ceil(h/step), ceil(w/step)) camera-z depth of the first surface (inf where none)."""
+        import open3d as o3d
+
+        key = (w, h, *np.asarray(K, float).ravel().round(6))
+        if key not in self._grid:
+            s = self.step
+            uu, vv = np.meshgrid(np.arange(0, w, s) + s / 2, np.arange(0, h, s) + s / 2)
+            dirs = np.stack([(uu - K[0, 2]) / K[0, 0], (vv - K[1, 2]) / K[1, 1], np.ones_like(uu)], -1)
+            self._grid[key] = dirs.reshape(-1, 3)  # z = 1, so the hit distance t is the camera depth
+        dirs = self._grid[key]
+        R, t = T_world_cam[:3, :3], T_world_cam[:3, 3]
+        rays = np.concatenate([np.broadcast_to(t, dirs.shape), dirs @ R.T], 1).astype(np.float32)
+        hit = self.scene.cast_rays(o3d.core.Tensor(rays))["t_hit"].numpy()
+        s = self.step
+        return torch.as_tensor(hit.reshape((h + s - 1) // s, (w + s - 1) // s), device=dev)
+
+
 def visible(u, v, z, w: int, h: int, max_depth: float, cell: int = 4, rel_tol: float = 0.03,
-            abs_tol: float = 0.05):
-    """Indices of points inside the image and in front (coarse z-buffer over the points themselves)."""
+            abs_tol: float = 0.05, depth: torch.Tensor | None = None, step: int = 4,
+            depth_tol: tuple = (0.01, 0.04)):
+    """Indices of points inside the image and in front (coarse z-buffer over the points themselves).
+
+    ``depth`` (from ``MeshDepth``, ``step`` pixels per cell): a point must also be no further than
+    the mesh surface at its pixel, within ``depth_tol`` = (relative, absolute metres).
+    """
     ok = (z > 0.1) & (z < max_depth) & (u >= 0) & (u < w) & (v >= 0) & (v < h)
     idx = torch.nonzero(ok).squeeze(1)
     ui, vi, d = u[idx].long(), v[idx].long(), z[idx]
+    if depth is not None:
+        front = d <= depth[vi // step, ui // step] * (1 + depth_tol[0]) + depth_tol[1]
+        idx, ui, vi, d = idx[front], ui[front], vi[front], d[front]
     gw = (w + cell - 1) // cell
     cells = (vi // cell) * gw + ui // cell
     zbuf = torch.full((gw * ((h + cell - 1) // cell),), float("inf"), device=z.device)

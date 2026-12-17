@@ -59,6 +59,11 @@ class BagOptions:
     ring_bias_mm: float = 0.0
     imu_noise: ImuNoise | None = None
     jpeg_quality: int = 90
+    # > 0: record like the device, all sensors at once. Camera frames are taken as the renderer
+    # produces them (RUN/camera/<name>/%06d.png at this rate), merged in time with LiDAR and IMU;
+    # nothing waits for the whole render to finish.
+    follow_camera_rate: float = 0.0
+    follow_timeout_s: float = 900.0
 
 
 class _Msgs:
@@ -193,20 +198,51 @@ def write_bag(run: RunDir, out: Path, opts: BagOptions) -> dict:
             yield stamp, "gt", ts.serialize_cdr(m.odometry(stamp, "world", "base_link", Ti, v),
                                                 GT_TOPIC[1])
 
-    def camera_stream() -> Iterator:
-        frames = [f for f in cam.load_frames(run.camera_dir) if t0 <= f[1] <= t_end]
+    # (folder, frame id, image topic, info topic) per camera: the ZED alone, or every rig camera.
+    rig_cams = {c.name: c for c in sim.rig.cameras} if sim.rig.camera_list else {}
+    cameras = []
+    names = (list(rig_cams) or ["left"]) if opts.follow_camera_rate else cam.camera_names(run.camera_dir)
+    for name in names if opts.camera else []:
+        if name == "left" or name not in rig_cams:
+            cameras.append((name, cam.FRAME_ID, IMAGE_TOPIC[0], INFO_TOPIC[0]))
+        else:
+            c = rig_cams[name]
+            frame = cam.FRAME_ID if c.image_topic == IMAGE_TOPIC[0] else f"{name}_optical_frame"
+            cameras.append((name, frame, c.image_topic, c.info_topic))
+
+    def follow_frames(name):
+        """Frames as the renderer writes them (it renders every camera of one instant in turn)."""
+        import time as _time
+        times = np.arange(0.0, t_end + 1e-9, 1.0 / opts.follow_camera_rate)
+        for k, t in enumerate(times):
+            if t < t0:
+                continue
+            png = Path(run.camera_dir) / name / f"{k:06d}.png"
+            waited = 0.0
+            while not png.exists():
+                if waited > opts.follow_timeout_s:
+                    log.warning("camera %s: no frame %d after %.0f s, stopping this stream", name, k, waited)
+                    return
+                _time.sleep(0.5)
+                waited += 0.5
+            yield k, float(t), png
+
+    def camera_stream(name, frame, key) -> Iterator:
+        frames = follow_frames(name) if opts.follow_camera_rate else \
+            [f for f in cam.load_frames(run.camera_dir, name) if t0 <= f[1] <= t_end]
         for t, data, size in cam.iter_jpeg(frames, opts.jpeg_quality):
             stamp = _ns(opts.epoch0, t)
-            yield stamp, "image", ts.serialize_cdr(m.compressed(stamp, cam.FRAME_ID, data), IMAGE_TOPIC[1])
-            yield stamp, "info", ts.serialize_cdr(
-                m.camera_info(stamp, cam.FRAME_ID, sim.camera, size), INFO_TOPIC[1])
+            yield stamp, f"image:{key}", ts.serialize_cdr(m.compressed(stamp, frame, data), IMAGE_TOPIC[1])
+            yield stamp, f"info:{key}", ts.serialize_cdr(
+                m.camera_info(stamp, frame, sim.camera, size), INFO_TOPIC[1])
 
     streams = [lidar_stream(), imu_stream(), gt_stream()]
-    has_camera = opts.camera and bool(cam.load_frames(run.camera_dir))
-    if opts.camera and not has_camera:
+    if not opts.follow_camera_rate:
+        cameras = [c for c in cameras if cam.load_frames(run.camera_dir, c[0])]
+    if opts.camera and not cameras:
         log.warning("no rendered camera frames in %s; writing LiDAR/IMU only", run.camera_dir)
-    if has_camera:
-        streams.append(camera_stream())
+    for name, frame, _, _ in cameras:
+        streams.append(camera_stream(name, frame, name))
 
     out = Path(out)
     counts: dict[str, int] = {}
@@ -216,9 +252,9 @@ def write_bag(run: RunDir, out: Path, opts: BagOptions) -> dict:
             "imu": w.add_connection(*topics["imu"], typestore=ts),
             "gt": w.add_connection(*GT_TOPIC, typestore=ts),
         }
-        if has_camera:
-            conns["image"] = w.add_connection(*IMAGE_TOPIC, typestore=ts)
-            conns["info"] = w.add_connection(*INFO_TOPIC, typestore=ts)
+        for name, _, image_topic, info_topic in cameras:
+            conns[f"image:{name}"] = w.add_connection(image_topic, IMAGE_TOPIC[1], typestore=ts)
+            conns[f"info:{name}"] = w.add_connection(info_topic, INFO_TOPIC[1], typestore=ts)
         for stamp, key, raw in heapq.merge(*streams, key=lambda x: x[0]):
             w.write(conns[key], stamp, raw)
             counts[key] = counts.get(key, 0) + 1

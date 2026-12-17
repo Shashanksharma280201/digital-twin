@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Digital twin · live map</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="/src/style.css" />
+</head>
+<body>
+  <header class="bar">
+    <div class="brand">Digital twin <span id="site">house</span></div>
+    <div class="seg" id="modes">
+      <button data-mode="map" class="on">Map</button>
+      <button data-mode="follow">Follow robot</button>
+      <button data-mode="camera">Robot camera</button>
+    </div>
+    <div class="group">
+      <button id="play" title="Play / pause the simulation">Pause</button>
+      <select id="speed" title="Replay speed">
+        <option value="0.5">0.5×</option><option value="1" selected>1×</option>
+        <option value="2">2×</option><option value="4">4×</option>
+      </select>
+      <input id="scrub" type="range" min="0" max="1" step="0.1" value="0" title="Seek" />
+      <span id="clock" class="mono">0:00</span>
+    </div>
+    <div class="group">
+      <button id="addGoal" title="Click on the map to place a goal">Add goal</button>
+      <button id="clearGoals">Clear</button>
+    </div>
+    <div class="group"><button id="fresh" title="Colour the map by what this walk saw">Freshness</button></div>
+    <div class="status"><span id="link" class="dot off"></span><span id="linkText">offline</span></div>
+  </header>
+
+  <main id="stage" class="mode-map">
+    <section id="simPane" class="pane">
+      <div class="label">Simulator camera <span class="mono" id="frameNo"></span></div>
+      <img id="simcam" alt="Simulator camera frame" />
+    </section>
+    <section id="viewPane" class="pane">
+      <div class="label" id="viewLabel">Twin, rendered in the browser</div>
+      <div id="viewport">
+        <img id="overlayImg" alt="" />
+      </div>
+      <label class="overlayToggle"><input type="checkbox" id="overlay" /> Overlay sim frame</label>
+    </section>
+  </main>
+
+  <aside id="missions" class="card">
+    <div class="cardTitle">Mission</div>
+    <ol id="goalList"><li class="muted">No goals. Use “Add goal” and click the map.</li></ol>
+  </aside>
+
+  <aside id="changesCard" class="card">
+    <div class="cardTitle">Site changes</div>
+    <div id="liveSummary" class="muted small"></div>
+    <div id="freshLine" class="small"></div>
+    <ul id="changeList"></ul>
+    <div class="legend small"><i style="background:#4cc38a"></i>confirmed <i style="background:#f2a33a"></i>changed
+      <i style="background:#5b9cf5"></i>filled in <i style="background:#59636a"></i>not seen</div>
+  </aside>
+
+  <aside id="siteCard" class="card">
+    <div class="cardTitle">Site progress</div>
+    <div class="muted small">One map, updated after every walk. Pick a run to see the site after it.</div>
+    <ol id="runList"></ol>
+    <button id="replayRun" title="Replay this run's walk on the map as it was before it">Replay this walk</button>
+  </aside>
+
+  <aside id="stats" class="card mono"></aside>
+  <div id="loading" class="card">Loading map…</div>
+
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

@@ -179,7 +179,7 @@ class Bag:
         """
         for _, _, msg in self.messages([self.resolve(topic)]):
             stamp = stamp_to_sec(msg.header.stamp)
-            yield stamp, ((lambda m=msg: decode_compressed_image(m)) if lazy else decode_compressed_image(msg))
+            yield stamp, (LazyImage(msg) if lazy else decode_compressed_image(msg))
 
     def image_stamps(self, topic: str = IMAGE_TOPIC) -> np.ndarray:
         return np.array([stamp_to_sec(m.header.stamp) for _, _, m in self.messages([self.resolve(topic)])])
@@ -303,6 +303,19 @@ def livox_custom_to_scan(raw, tag_filter: bool = True) -> Scan:
     keep = np.isfinite(xyz).all(axis=1) & (np.abs(xyz).sum(axis=1) > 0)
     return _make_scan(base, xyz[keep], pts["refl"][keep].astype(np.float32), rel[keep],
                       pts["line"][keep].astype(np.uint16), frame_id)
+
+
+class LazyImage:
+    """A CompressedImage that decodes on every call. Holding one costs the JPEG (~0.25 MB), not the
+    pixels, and it stays valid after the bag moves on (``reusable``)."""
+
+    reusable = True
+
+    def __init__(self, msg):
+        self.data, self.format = np.array(msg.data, dtype=np.uint8), msg.format  # own copy of the bytes
+
+    def __call__(self) -> np.ndarray:
+        return decode_compressed_image(self)
 
 
 def decode_compressed_image(msg) -> np.ndarray:

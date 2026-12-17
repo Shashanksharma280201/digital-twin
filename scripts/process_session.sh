@@ -31,7 +31,7 @@ source "${here}/jetson/env.sh"
 py="${DT_VENV}/bin/python"
 
 session="$1"; shift || true
-self_zone=0.8; refine=1; polish=0; mesh=1; calibrate=0; ring_file=""; texture=1
+self_zone=0.8; refine=1; polish=0; mesh=1; calibrate=0; ring_file=""; texture=1; colour=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --self-zone) self_zone="$2"; shift ;;
@@ -41,6 +41,7 @@ while [ $# -gt 0 ]; do
     --ring-calib) ring_file="$2"; shift ;;
     --no-mesh) mesh=0; texture=0 ;;
     --no-texture) texture=0 ;;
+    --site-update) texture=0; colour=0 ;;  # dtp site add textures only what it takes from this walk
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -81,6 +82,6 @@ if [ "$polish" -eq 1 ]; then
 fi
 # texture first: it aligns the camera at full size and saves it; colour reuses that alignment
 [ "$texture" -eq 1 ] && run "texture (GPU)" dtp texture "$session"
-run "colour (GPU)" dtp colorize "$session"
+[ "$colour" -eq 1 ] && run "colour (GPU)" dtp colorize "$session"
 run "quality report" "$py" "${here}/analysis/map_quality.py" "$session"
 echo "total ${SECONDS} s -> ${session}/products"

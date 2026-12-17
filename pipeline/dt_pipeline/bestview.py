@@ -30,6 +30,7 @@ TOPK = 6
 SMOOTH = 0.5  # cost of disagreeing with one neighbour, in units of relative view quality
 ICM_ITERS = 6
 MEDIAN_VIEWS = 3
+TEXEL_CHUNK = 8_000_000  # texels coloured at once (~100 bytes of GPU memory each)
 
 
 def face_edges(faces: np.ndarray) -> np.ndarray:
@@ -58,12 +59,15 @@ def _frame(f, gain, dev):
 
 def best_view_colours(verts: np.ndarray, faces: np.ndarray, normals: np.ndarray, texel_xyz: np.ndarray,
                       texel_bary: np.ndarray, kf, gains: torch.Tensor, K: np.ndarray, max_depth: float = 15.0,
-                      dev: torch.device | None = None) -> tuple[np.ndarray, np.ndarray, dict]:
+                      dev: torch.device | None = None, occluder=None) -> tuple[np.ndarray, np.ndarray, dict]:
     """RGB uint8 per texel and a seen mask.
 
     Texels are grouped by triangle: texel ``t`` lies on triangle ``t // nb`` with barycentrics
     ``texel_bary[t % nb]`` (``nb = len(texel_bary)``), as ``texture.texel_positions`` lays them out.
     ``kf``: keyframes (``.bgr``, ``.T_wc``, ``.sharp``); ``gains``: (frames, 3) RGB.
+    ``occluder``: ``gpu.MeshDepth`` of this mesh; a triangle is then coloured only from frames that
+    see it directly (not through a gap between points, e.g. through a wall). Triangles are always
+    coloured from their front side only: their normals point to where the LiDAR saw them from.
     """
     dev = dev or gpu.device()
     nb, nF = len(texel_bary), len(faces)
@@ -75,12 +79,15 @@ def best_view_colours(verts: np.ndarray, faces: np.ndarray, normals: np.ndarray,
     best_l = torch.full((nF, TOPK), -1, dtype=torch.long, device=dev)
     best_c = torch.zeros((nF, TOPK, 3), device=dev)
     for j, f in enumerate(kf):
-        h, w = f.bgr.shape[:2]
-        u, v, z = gpu.project(C, f.T_wc, K)
-        idx, ui, vi, d = gpu.visible(u, v, z, w, h, max_depth)
-        uc, vc, zc = gpu.project(V, f.T_wc, K)
+        h, w = f.hw
+        Kf = f.K if getattr(f, "K", None) is not None else K
+        dz = occluder(f.T_wc, Kf, w, h, dev) if occluder is not None else None
+        step = occluder.step if occluder is not None else 4
+        u, v, z = gpu.project(C, f.T_wc, Kf)
+        idx, ui, vi, d = gpu.visible(u, v, z, w, h, max_depth, depth=dz, step=step)
+        uc, vc, zc = gpu.project(V, f.T_wc, Kf)
         vis_v = torch.zeros(len(V), dtype=torch.bool, device=dev)
-        vis_v[gpu.visible(uc, vc, zc, w, h, max_depth)[0]] = True
+        vis_v[gpu.visible(uc, vc, zc, w, h, max_depth, depth=dz, step=step)[0]] = True
         cor = Fc[idx]
         ok = ((uc[cor] >= 0) & (uc[cor] < w - 1) & (vc[cor] >= 0) & (vc[cor] < h - 1) & (zc[cor] > 0.1)
               & vis_v[cor]).all(1)
@@ -88,7 +95,7 @@ def best_view_colours(verts: np.ndarray, faces: np.ndarray, normals: np.ndarray,
         if len(idx) == 0:
             continue
         ray = torch.as_tensor(f.T_wc[:3, 3], dtype=torch.float32, device=dev) - C[idx]
-        cos = (N[idx] * ray).sum(1).abs() / ray.norm(dim=1).clamp_min(1e-6)
+        cos = (N[idx] * ray).sum(1) / ray.norm(dim=1).clamp_min(1e-6)  # < 0: seen from behind
         r2 = ((ui - w / 2) / (w / 2)) ** 2 + ((vi - h / 2) / (h / 2)) ** 2
         s = f.sharp * (1.0 - 0.4 * r2).clamp(0.2, 1.0) * cos / d.clamp_min(0.5) ** 2
         s = torch.where(cos > 0.2, s, torch.zeros_like(s))  # grazing views smear texture
@@ -139,45 +146,62 @@ def best_view_colours(verts: np.ndarray, faces: np.ndarray, normals: np.ndarray,
     labs = [lab] + [torch.where(rest.values[:, r] > 0, best_l.gather(1, rest.indices[:, r:r + 1])[:, 0],
                                 torch.full_like(lab, -1)) for r in range(MEDIAN_VIEWS - 1)]
     T = len(texel_xyz)
-    X = torch.as_tensor(texel_xyz, dtype=torch.float32, device=dev)
-    tex_face = torch.arange(T, device=dev) // nb
-    rgb_r = torch.full((MEDIAN_VIEWS, T, 3), float("nan"), device=dev)
+    nk = len(kf) + 1
+
+    def by_frame(L):  # indices sorted by frame label, and each frame's slice bounds (-1 sorts first)
+        o = torch.argsort(L)
+        return o, torch.searchsorted(L[o], torch.arange(nk, device=dev)).tolist()
+
+    # corners of every face (for seam levelling), from the same views as its texels
+    fgroups = [by_frame(L) for L in labs]
     corner_r = torch.full((MEDIAN_VIEWS, nF, 3, 3), float("nan"), device=dev)
-    groups = []  # per rank: faces and texels sorted by frame, with each frame's slice bounds
-    for L in labs:
-        fo = torch.argsort(L)
-        to = torch.argsort(L[tex_face])
-        fb = torch.searchsorted(L[fo], torch.arange(len(kf) + 1, device=dev))
-        tb = torch.searchsorted(L[tex_face][to], torch.arange(len(kf) + 1, device=dev))
-        groups.append((fo, fb.tolist(), to, tb.tolist()))
     for j, f in enumerate(kf):
-        img = blur = None
-        for r, (fo, fb, to, tb) in enumerate(groups):
+        Kf = f.K if getattr(f, "K", None) is not None else K
+        blur = None
+        for r, (fo, fb) in enumerate(fgroups):
             fj = fo[fb[j]:fb[j + 1]]
             if len(fj) == 0:
                 continue
-            if img is None:
-                img = _frame(f, gains[j], dev)
-                blur = Fn.avg_pool2d(img, 5, 1, 2)
-            ti = to[tb[j]:tb[j + 1]]
-            u, v, _ = gpu.project(X[ti], f.T_wc, K)
-            rgb_r[r, ti] = bilinear(img, u, v).flip(-1)
-            u, v, _ = gpu.project(V[Fc[fj].reshape(-1)], f.T_wc, K)
+            if blur is None:
+                blur = Fn.avg_pool2d(_frame(f, gains[j], dev), 5, 1, 2)
+            u, v, _ = gpu.project(V[Fc[fj].reshape(-1)], f.T_wc, Kf)
             corner_r[r, fj] = bilinear(blur, u, v).flip(-1).reshape(-1, 3, 3)
-    rgb = torch.nan_to_num(torch.nanmedian(rgb_r, 0).values, 128.0)
     corner = torch.nan_to_num(torch.nanmedian(corner_r, 0).values, 128.0)
-    del rgb_r, corner_r
+    del corner_r, fgroups
 
-    # 5. seam levelling
+    # 5. seam levelling offsets: each face corner moves to the mean of that vertex over its faces
     fs = torch.nonzero(seen_f).squeeze(1)
     vsum = torch.zeros((len(verts), 3), device=dev).index_add_(0, Fc[fs].reshape(-1), corner[fs].reshape(-1, 3))
     vcnt = torch.zeros(len(verts), device=dev).index_add_(0, Fc[fs].reshape(-1), torch.ones(len(fs) * 3, device=dev))
     off = (vsum / vcnt.clamp_min(1)[:, None])[Fc] - corner  # (faces, corners, rgb)
+    del vsum, vcnt, corner
     B = torch.as_tensor(texel_bary, dtype=torch.float32, device=dev)
-    rgb += (off[tex_face] * B[torch.arange(T, device=dev) % nb][:, :, None]).sum(1)
 
-    seen = seen_f[tex_face]
-    out = torch.full((T, 3), 128.0, device=dev)
-    out[seen] = rgb[seen]
+    # texels, a chunk of faces at a time: all of a large mesh's texels at once do not fit the GPU
+    out = np.full((T, 3), 128, np.uint8)
+    step = max(1, TEXEL_CHUNK // nb)
+    for f0 in range(0, nF, step):
+        f1 = min(nF, f0 + step)
+        t0, t1 = f0 * nb, f1 * nb
+        X = torch.as_tensor(texel_xyz[t0:t1], dtype=torch.float32, device=dev)
+        tf = torch.arange(f0, f1, device=dev).repeat_interleave(nb)
+        groups = [by_frame(L[tf]) for L in labs]
+        rgb_r = torch.full((MEDIAN_VIEWS, t1 - t0, 3), float("nan"), device=dev)
+        for j, f in enumerate(kf):
+            if all(tb[j] == tb[j + 1] for _, tb in groups):
+                continue
+            Kf = f.K if getattr(f, "K", None) is not None else K
+            img = _frame(f, gains[j], dev)
+            for r, (to, tb) in enumerate(groups):
+                ti = to[tb[j]:tb[j + 1]]
+                if len(ti):
+                    u, v, _ = gpu.project(X[ti], f.T_wc, Kf)
+                    rgb_r[r, ti] = bilinear(img, u, v).flip(-1)
+        rgb = torch.nan_to_num(torch.nanmedian(rgb_r, 0).values, 128.0)
+        del rgb_r
+        rgb += (off[tf] * B[torch.arange(t1 - t0, device=dev) % nb][:, :, None]).sum(1)
+        rgb[~seen_f[tf]] = 128.0
+        out[t0:t1] = rgb.clamp(0, 255).to(torch.uint8).cpu().numpy()
+        del X, tf, groups, rgb
     stats["views_used"] = int(torch.unique(lab[seen_f]).numel())
-    return out.clamp(0, 255).to(torch.uint8).cpu().numpy(), seen.cpu().numpy(), stats
+    return out, np.repeat(seen_f.cpu().numpy(), nb), stats

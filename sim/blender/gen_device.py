@@ -1,6 +1,7 @@
 """Parametric DT-1 handheld scanner (design §5, gen_device; research/08 "Proposed device").
 
 blender -b --factory-startup -P sim/blender/gen_device.py -- --out RUN --profile mid360|airy [--render]
+    [--mount wedge|upright] [--side-cameras]
 
 Device frame = base_link at the grip centre, ROS axes (x forward, y left, z up).
 Sensor frames are empties (base_link, lidar_link, imu_link, zed_camera_link,
@@ -83,7 +84,17 @@ def text_mesh(name, body, size, col, mat):
     return obj
 
 
-def build_device(profile):
+SIDE_YAW = math.radians(45.0)      # side cameras turned out from straight ahead
+SIDE_CAM = (0.03, 0.045, 0.035)    # small camera module (same lens as the ZED left camera)
+# Bag topics per camera (front = the ZED's own topics, so single-camera runs are unchanged).
+CAMERA_TOPICS = {
+    "front": ("/zed/zed_node/rgb/color/rect/image/compressed", "/zed/zed_node/rgb/color/rect/camera_info"),
+    "left45": ("/dt/cam_left45/image/compressed", "/dt/cam_left45/camera_info"),
+    "right45": ("/dt/cam_right45/image/compressed", "/dt/cam_right45/camera_info"),
+}
+
+
+def build_device(profile, mount="wedge", side_cameras=False):
     col = C.collection("DT_device")
     root = bpy.data.objects.new("DT1", None)  # == base_link
     root.empty_display_type = "PLAIN_AXES"
@@ -136,10 +147,11 @@ def build_device(profile):
         place(ring, root, zc + R_zed @ Vector((ZED[0] / 2 + 0.0015, side * BASELINE / 2, 0)),
               R_zed @ rot_y(math.pi / 2))
 
-    # LiDAR wedge on the top deck, pitched forward.
+    # LiDAR on the top deck: on a wedge pitched forward, or upright on a flat plate (like the real rig).
     deck_z = hc.z + HEAD[2] / 2
-    P = Vector((hc.x, 0.0, deck_z + 0.03))
-    t = math.tan(WEDGE_PITCH)
+    pitch = WEDGE_PITCH if mount == "wedge" else 0.0
+    P = Vector((hc.x, 0.0, deck_z + (0.03 if mount == "wedge" else 0.008)))
+    t = math.tan(pitch)
     hw = 0.0375
     vb = [(hc.x + dx, dy, deck_z) for dx, dy in ((-hw, -hw), (hw, -hw), (hw, hw), (-hw, hw))]
     vt = [(hc.x + dx, dy, P.z - t * dx) for dx, dy in ((-hw, -hw), (hw, -hw), (hw, hw), (-hw, hw))]
@@ -147,7 +159,7 @@ def build_device(profile):
                                              (2, 3, 7, 6), (3, 0, 4, 7)], col)
     C.tag(wedge, "device", "anodised_dark")
     wedge.parent = root
-    R_l = rot_y(WEDGE_PITCH)
+    R_l = rot_y(pitch)
     up = R_l @ Vector((0, 0, 1))
     if profile == "mid360":
         body = rounded_box("Mid360Body", (0.065, 0.065, 0.030), col, "anodised_dark", 0.008)
@@ -201,6 +213,17 @@ def build_device(profile):
         "zed_camera_link": M_zed_link,
         "zed_left_optical": M_left,
     }
+    if side_cameras:
+        # Two camera modules on the head's front corners, turned out by SIDE_YAW, pitched like the ZED.
+        for name, side in (("left45", 1), ("right45", -1)):
+            R_c = Matrix.Rotation(side * SIDE_YAW, 3, "Z") @ R_zed
+            cc = hc + Vector((HEAD[0] / 2 - 0.012, side * (HEAD[1] / 2 + SIDE_CAM[1] / 2 - 0.01), 0.004))
+            body = rounded_box(f"Cam_{name}", SIDE_CAM, col, "anodised_dark", 0.005)
+            place(body, root, cc, R_c)
+            lens = C.cylinder("Lens", 0.0085, 0.004, (0, 0, 0), verts=32, col=col, dt_class="device", mat="glass")
+            place(lens, root, cc + R_c @ Vector((SIDE_CAM[0] / 2 + 0.002, 0, 0)), R_c @ rot_y(math.pi / 2))
+            frames[f"cam_{name}_optical"] = Matrix.LocRotScale(cc + R_c @ Vector((SIDE_CAM[0] / 2, 0, 0)),
+                                                               (R_c @ R_LINK_OPTICAL).to_quaternion(), None)
     for name, M in frames.items():
         empty(name, M, root, col)
     return root, frames
@@ -249,6 +272,12 @@ def write_rig(run, profile, frames):
         "camera_time_offset": 0.0,
         "camera": CAMERA,
     }
+    cams = [("front", "zed_left_optical")] + [(n, f"cam_{n}_optical") for n in ("left45", "right45")
+                                              if f"cam_{n}_optical" in frames]
+    if len(cams) > 1:
+        rig["cameras"] = [{"name": n, "T_lidar_camera_optical": C.matrix_to_pose(inv @ frames[f]),
+                           "image_topic": CAMERA_TOPICS[n][0], "info_topic": CAMERA_TOPICS[n][1]}
+                          for n, f in cams]
     C.write_rig_yaml(run / "rig_sim.yaml", rig)
     return rig
 
@@ -332,13 +361,17 @@ def main():
     args = C.parse_args(lambda p: (
         p.add_argument("--out", required=True),
         p.add_argument("--profile", default="mid360", choices=["mid360", "airy"]),
+        p.add_argument("--mount", default="wedge", choices=["wedge", "upright"],
+                       help="LiDAR on a 30 deg forward wedge (DT-1) or upright (like the real rig)"),
+        p.add_argument("--side-cameras", action="store_true",
+                       help="add two cameras turned +-45 deg (rig_sim 'cameras': front, left45, right45)"),
         p.add_argument("--render", action="store_true"),
     ))
     run = C.run_dir(args.out)
     (run / "device").mkdir(exist_ok=True)
     t0 = time.time()
     C.reset_scene()
-    root, frames = build_device(args.profile)
+    root, frames = build_device(args.profile, args.mount, args.side_cameras)
     rig = write_rig(run, args.profile, frames)
     build_extras(root)
     bpy.ops.wm.save_as_mainfile(filepath=str(run / "device" / f"device_{args.profile}.blend"))

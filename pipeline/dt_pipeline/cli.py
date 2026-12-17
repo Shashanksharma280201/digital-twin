@@ -6,10 +6,15 @@ import argparse
 import json
 import logging
 import sys
+from pathlib import Path
 
 from . import steps
 from .io import CAMERA_INFO_TOPIC, IMAGE_TOPIC, ODOM_TOPIC, POINTS_TOPIC
 from .session import Session
+
+
+def _names(text: str | None) -> list[str] | None:
+    return [n.strip() for n in text.split(",") if n.strip()] if text else None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -38,6 +43,8 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--voxel", type=float, default=0.02)
     s.add_argument("--mesh-voxel", type=float, default=0.02)
     s.add_argument("--min-weight", type=float, default=3.0)
+    s.add_argument("--fill-voxel", type=float, default=0.05,
+                   help="fill mesh holes from a coarser pass at this voxel size (0 = no filling)")
     s.add_argument("--self-zone", type=float, default=0.8, help="drop returns closer than this (operator, rig)")
     s.add_argument("--no-mesh", action="store_true")
     s.add_argument("--min-hits", type=int, default=3,
@@ -86,6 +93,21 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--voxel", type=float, default=0.05)
     s.add_argument("--m3c2", action="store_true", help="also run py4dgeo M3C2")
 
+    s = sub.add_parser("update", help="merge a new walk into a twin: confirm, replace what changed, fill holes")
+    s.add_argument("base", help="session holding the current twin (products/mesh.ply + textured/)")
+    s.add_argument("session", help="the new walk, processed (mesh + texture)")
+    s.add_argument("--out", required=True, help="output products folder")
+    s.add_argument("--every", type=int, default=2, help="use every Nth scan")
+    s.add_argument("--rays", type=int, default=6000, help="rays cast per scan")
+
+    s = sub.add_parser("site", help="a site's master twin, updated by every new walk (versions v001, v002, ...)")
+    s.add_argument("action", choices=["init", "add", "consolidate", "list"],
+                   help="consolidate: fuse every walk so far into one mesh, textured, as the next version")
+    s.add_argument("site", help="site folder")
+    s.add_argument("session", nargs="?", help="processed walk (init: the first one; add: the next one)")
+    s.add_argument("--every", type=int, default=2, help="use every Nth scan")
+    s.add_argument("--rays", type=int, default=6000, help="rays cast per scan")
+
     s = sub.add_parser("colorize", help="colour the LiDAR map from the camera images (map_rgb.laz)")
     s.add_argument("session")
     s.add_argument("--image-topic", default=IMAGE_TOPIC)
@@ -99,6 +121,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--cpu", action="store_true", help="CPU path (no PyTorch)")
     s.add_argument("--no-exposure", action="store_true", help="no per-frame exposure compensation")
     s.add_argument("--no-align", action="store_true", help="keep the trajectory's camera poses (no per-frame alignment)")
+    s.add_argument("--cameras", default=None, help="comma-separated rig camera names to use (default all)")
 
     s = sub.add_parser("texture", help="image-textured mesh from mesh.ply -> products/textured/mesh.obj")
     s.add_argument("session")
@@ -110,6 +133,7 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--method", choices=["best", "blend"], default="best",
                    help="best = each triangle from its best few views (sharp); blend = weighted blend of all views")
     s.add_argument("--no-align", action="store_true", help="keep the trajectory's camera poses (no per-frame alignment)")
+    s.add_argument("--cameras", default=None, help="comma-separated rig camera names to use (default all)")
 
     s = sub.add_parser("extrinsic", help="target-free LiDAR->camera refinement from zed.svo2 (photometric)")
     s.add_argument("session")
@@ -145,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(steps.ingest(Session(a.session), a.topic, a.odom_topic, a.workers, not a.keep_mixed)))
     elif a.cmd == "fuse":
         print(json.dumps(steps.fuse(Session(a.session), a.voxel, a.mesh_voxel, None, a.min_weight, a.self_zone,
-                                    mesh=not a.no_mesh, min_hits=a.min_hits)))
+                                    mesh=not a.no_mesh, min_hits=a.min_hits, fill_voxel=a.fill_voxel or None)))
     elif a.cmd == "ringcal":
         print(json.dumps(steps.ringcal(Session(a.session), a.topic, a.every)))
     elif a.cmd == "polish":
@@ -161,14 +185,31 @@ def main(argv: list[str] | None = None) -> int:
         print(res.T_ref_src)
     elif a.cmd == "diff":
         print(json.dumps(steps.diff(Session(a.ref), Session(a.session), a.voxel, a.m3c2), indent=2))
+    elif a.cmd == "update":
+        from . import update as update_mod
+        print(json.dumps(update_mod.run(Session(a.base), Session(a.session), Path(a.out).expanduser(),
+                                        every=a.every, rays_per_scan=a.rays), indent=2))
+    elif a.cmd == "site":
+        from . import site as site_mod
+        if a.action in ("init", "add") and not a.session:
+            raise SystemExit(f"dtp site {a.action}: give the walk's session")
+        if a.action == "init":
+            res = site_mod.init(Path(a.site), Session(a.session))
+        elif a.action == "add":
+            res = site_mod.add(Path(a.site), Session(a.session), every=a.every, rays_per_scan=a.rays)
+        elif a.action == "consolidate":
+            res = site_mod.consolidate(Path(a.site))
+        else:
+            res = site_mod.listing(Path(a.site))
+        print(json.dumps(res, indent=2))
     elif a.cmd == "colorize":
         steps.colorize(Session(a.session), a.image_topic, a.info_topic, a.every, a.max_depth, a.source,
                        a.svo_scale, a.blur_skip, use_gpu=not a.cpu, exposure=not a.no_exposure,
-                       align=not a.no_align)
+                       align=not a.no_align, cameras=_names(a.cameras))
     elif a.cmd == "texture":
         print(steps.texture(Session(a.session), source=a.source, cell=a.cell, sharpen=a.sharpen,
                             exposure=not a.no_exposure, holdout=a.holdout, method=a.method,
-                            align=not a.no_align))
+                            align=not a.no_align, cameras=_names(a.cameras)))
     elif a.cmd == "extrinsic":
         print(json.dumps(steps.extrinsic(Session(a.session), a.frames, apply=a.apply), indent=2))
     elif a.cmd == "mesh":

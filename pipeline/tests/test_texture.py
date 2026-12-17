@@ -55,3 +55,35 @@ def test_viewer_uvs_land_on_the_atlas_row():
     for t in range(9):
         rows = (uv[t, :, 1] * side).astype(int)
         assert (rows // 7 == rc[t, 0]).all()
+
+
+def test_best_view_texels_do_not_depend_on_chunk_size(monkeypatch):
+    """Large meshes are textured a chunk of faces at a time; the result must not change."""
+    import torch
+
+    from dt_pipeline import bestview
+    from dt_pipeline.viewalign import Keyframe
+
+    rng = np.random.default_rng(0)
+    g = np.stack(np.meshgrid(np.linspace(-1, 1, 12), np.linspace(-1, 1, 12)), -1).reshape(-1, 2)
+    verts = np.column_stack([g, np.full(len(g), 3.0)])  # a 2 x 2 m sheet 3 m in front of the camera
+    faces = np.array([[i * 12 + j, i * 12 + j + 1, (i + 1) * 12 + j] for i in range(11) for j in range(11)]
+                     + [[i * 12 + j + 1, (i + 1) * 12 + j + 1, (i + 1) * 12 + j] for i in range(11) for j in range(11)])
+    normals = np.tile([0.0, 0.0, -1.0], (len(faces), 1))  # facing the camera
+    K = np.array([[200.0, 0, 160], [0, 200.0, 120], [0, 0, 1]])
+    kf = []
+    for k in range(4):
+        T = np.eye(4)
+        T[:3, 3] = [0.15 * k - 0.2, 0.05 * k, 0.1 * k]
+        kf.append(Keyframe(rng.integers(0, 255, (240, 320, 3), dtype=np.uint8), T, 1.0))
+    cell = 4
+    side, rc = texture.atlas_layout(len(faces), cell)
+    xyz, _ = texture.texel_positions(verts, faces, side, rc, cell)
+    _, bary = texture.texel_barycentrics(cell)
+    gains = torch.ones((len(kf), 3))
+    dev = torch.device("cpu")
+    whole = bestview.best_view_colours(verts, faces, normals, xyz, bary, kf, gains, K, dev=dev)
+    monkeypatch.setattr(bestview, "TEXEL_CHUNK", 7 * len(bary))  # 7 faces per chunk
+    chunked = bestview.best_view_colours(verts, faces, normals, xyz, bary, kf, gains, K, dev=dev)
+    assert whole[1].mean() > 0.9
+    assert np.array_equal(whole[0], chunked[0]) and np.array_equal(whole[1], chunked[1])

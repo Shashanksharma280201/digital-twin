@@ -2,6 +2,8 @@
 
 blender -b --factory-startup -P sim/blender/gen_world.py -- --out RUN --variant day1 [--seed 7]
 
+Variants: day1, day2 (construction site), pillar (one column), room (furnished room, room.py),
+house (two-storey house under construction, house.py).
 Writes RUN/world/world_<variant>.blend and RUN/world/mesh_<variant>.npz.
 day2 is the same site one "week" later: roof slab poured, more blockwork, scaffold
 extended, excavator moved, spoil pile reduced, a new pallet stack.
@@ -449,6 +451,17 @@ def build(variant, seed):
     rng = np.random.default_rng(seed)
     scene = C.reset_scene()
     site = C.collection("Site")
+    if variant == "room":
+        import room
+        room.build_room(site)
+        room.setup_lights(scene)
+        C.setup_eevee(scene)
+        return scene
+    if variant == "house":
+        import house
+        house.build_house(site, scene, seed)
+        C.setup_eevee(scene)
+        return scene
     if variant == "pillar":
         pillar_scene(site)
         C.setup_sky(scene)
@@ -488,7 +501,7 @@ def build(variant, seed):
 def main():
     args = C.parse_args(lambda p: (
         p.add_argument("--out", required=True),
-        p.add_argument("--variant", default="day1", choices=["day1", "day2", "pillar"]),
+        p.add_argument("--variant", default="day1", choices=["day1", "day2", "pillar", "room", "house"]),
         p.add_argument("--seed", type=int, default=7),
     ))
     run = C.run_dir(args.out)

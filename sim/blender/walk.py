@@ -100,13 +100,13 @@ def hand_attitude(t, yaw, gait, ramp, phase, rng, pitch0=math.radians(-3.0)):
     return np.stack([qx, qy, qz, qw], 1)
 
 
-def generate(duration, seed, bvh):
+def generate(duration, seed, bvh, waypoints=WAYPOINTS, v_range=(0.8, 1.5), pan_times=None, sigma=1.0):
     rng = np.random.default_rng(seed)
-    s_path, xy = smooth_path(WAYPOINTS)
+    s_path, xy = smooth_path(waypoints, sigma=sigma)
     L = s_path[-1]
     walk_time = duration - STATIC_START - STATIC_END
     v = L / (walk_time - RAMP)  # trapezoid speed profile
-    if not 0.8 <= v <= 1.5:
+    if not v_range[0] <= v <= v_range[1]:
         raise SystemExit(f"[walk] path {L:.1f} m needs {v:.2f} m/s for {duration}s; adjust --duration")
     n = int(duration * RATE) + 1
     t = np.arange(n) / RATE
@@ -140,11 +140,228 @@ def generate(duration, seed, bvh):
 
     # Slow look-around pans while walking.
     pans = np.zeros(n)
-    for tc, amp in ((18.0, 0.6), (37.0, -0.7), (55.0, 0.5), (72.0, -0.5)):
+    for tc, amp in (pan_times or ((18.0, 0.6), (37.0, -0.7), (55.0, 0.5), (72.0, -0.5))):
         if tc < duration - 6:
             pans += amp * np.exp(-0.5 * ((t - tc) / 1.6) ** 2)
     q = hand_attitude(t, yaw + pans, gait, ramp, phase, rng)
     return t, np.stack([px, py, pz], 1), q, L, v
+
+
+def generate_room(seed, bvh, loops=2, speed=0.45):
+    """Indoor capture: ``loops`` laps around the table (room.ROOM_WALK) at a slow walking pace, with
+    a few glances to the side (as an operator looks at the walls), starting and ending at the same
+    spot, still, for loop closure."""
+    import room
+    pts = room.ROOM_WALK[:-1] * loops + [room.ROOM_WALK[-1]]
+    s_path, _ = smooth_path(pts, sigma=0.35)
+    duration = STATIC_START + STATIC_END + s_path[-1] / speed + RAMP
+    # Glances (s, rad): +left / -right, spread over both laps, kept short like a real look-around.
+    pans = [(t, a) for t, a in ((12.0, 0.7), (24.0, -0.6), (35.0, 0.8), (47.0, -0.7), (58.0, 0.6),
+                                (68.0, -0.8)) if t < duration - 6]
+    t, xyz, q, L, v = generate(duration, seed, bvh, pts, (0.2, 0.8), pans, sigma=0.35)
+    return t, xyz, q, L, v, duration
+
+
+def _smoothstep(x):
+    x = np.clip(x, 0.0, 1.0)
+    return x * x * (3 - 2 * x)
+
+
+def generate_room_full(seed, bvh, speed=0.4, spin_time=16.0):
+    """Full-coverage indoor capture: every surface floor to ceiling, from every side.
+
+    Three laps around the table (room.ROOM_WALK), each held differently:
+      lap 1  tilted down ~35 deg (floor, table top, chair seats, sofa, low furniture)
+      lap 2  slow nodding between ~30 deg down and ~30 deg up, and at each of the four corners the
+             operator stops and turns a full 360 deg on the spot while nodding
+      lap 3  level, with glances to the walls (+/-70 deg)
+    Starts and ends at the same spot, still, for loop closure. Turn and nod rates stay below
+    ~35 deg/s, like a careful hand-held scan."""
+    import room
+    rng = np.random.default_rng(seed)
+    W = room.ROOM_WALK
+    pts = W[:-1] * 3 + [W[-1]]
+    s_path, xy = smooth_path(pts, sigma=0.35)
+    L = s_path[-1]
+    lap = L / 3
+    # Corner stops on lap 2: the path points nearest the room corners' waypoints.
+    corners = [(5.7, 1.45), (5.6, 4.3), (1.35, 4.25), (1.25, 2.8)]
+    stops = []
+    for cx, cy in corners:
+        idx = np.where((s_path > lap) & (s_path < 2 * lap))[0]
+        j = idx[np.argmin(np.hypot(xy[idx, 0] - cx, xy[idx, 1] - cy))]
+        stops.append(s_path[j])
+    stops.sort()
+
+    # Arc length over time: cosine-ramped walks between pauses (start, corner spins, end).
+    dt = 1.0 / RATE
+    s_parts, spin_parts, walk_parts = [np.zeros(int(STATIC_START * RATE))], [], []
+    spin_parts.append(np.zeros(len(s_parts[0])))
+    walk_parts.append(np.zeros(len(s_parts[0])))
+    marks = [0.0] + stops + [L]
+    for k in range(len(marks) - 1):
+        d = marks[k + 1] - marks[k]
+        T = d / speed + RAMP
+        tt = np.arange(0, T, dt)
+        # Trapezoid speed with cosine ramps; integrate and rescale to exactly d.
+        r = _smoothstep(np.minimum(tt / RAMP, (T - tt) / RAMP))
+        seg = np.cumsum(r) * dt
+        seg = marks[k] + seg * d / seg[-1]
+        s_parts.append(seg)
+        spin_parts.append(np.full(len(tt), 2 * math.pi * k))  # heading after k full turns
+        walk_parts.append(r)
+        if k < len(stops):  # spin on the spot at this corner
+            ts = np.arange(0, spin_time, dt)
+            s_parts.append(np.full(len(ts), marks[k + 1]))
+            spin_parts.append(2 * math.pi * (k + _smoothstep((ts - 0.5) / (spin_time - 1.0))))
+            walk_parts.append(np.zeros(len(ts)))
+    tail = int(STATIC_END * RATE)
+    s_parts.append(np.full(tail, L)); walk_parts.append(np.zeros(tail))
+    spin_parts.append(np.full(tail, 2 * math.pi * len(stops)))
+    s = np.concatenate(s_parts)
+    walk = np.concatenate(walk_parts)
+    spin = np.concatenate(spin_parts)  # continuous: each corner adds one full turn
+    spinning = np.gradient(spin) != 0
+    n = len(s)
+    t = np.arange(n) / RATE
+    duration = t[-1]
+
+    px = lowpass(lowpass(np.interp(s, s_path, xy[:, 0]), 0.25), 0.25)
+    py = lowpass(lowpass(np.interp(s, s_path, xy[:, 1]), 0.25), 0.25)
+    tang = np.gradient(xy, axis=0)
+    yaw_path = np.unwrap(np.arctan2(tang[:, 1], tang[:, 0]))
+    yaw = lowpass(lowpass(np.interp(s, s_path, yaw_path), 1.5), 1.5)
+
+    gait = walk
+    phase = 2 * math.pi * 1.9 * t
+    left = np.stack([-np.sin(yaw), np.cos(yaw)], 1)
+    sway = 0.02 * np.sin(phase / 2) * gait
+    px += left[:, 0] * sway
+    py += left[:, 1] * sway
+    ground = np.array([ground_height(bvh, x, y) for x, y in zip(px[::100], py[::100])])
+    ground = lowpass(np.interp(t, t[::100], ground), 0.5)
+    pz = ground + HOLD_HEIGHT + 0.025 * np.sin(phase) * gait + 0.01 * np.sin(2 * math.pi * 0.13 * t)
+
+    # Pitch (+ = device looks down) by lap, blended smoothly between laps.
+    which = s / lap
+    w1 = 1 - _smoothstep((which - 0.95) / 0.1)          # lap 1
+    w3 = _smoothstep((which - 1.95) / 0.1)              # lap 3
+    w2 = 1 - w1 - w3                                     # lap 2
+    nod = math.radians(30) * np.sin(2 * math.pi * t / 7.0)
+    pitch = w1 * math.radians(35) + w2 * nod + w3 * math.radians(-3)
+    pitch = lowpass(pitch, 0.5)
+
+    # Lap 3: glances at the walls (left/right, both sides of the table loop).
+    pans = np.zeros(n)
+    t3 = t[np.argmax(which > 2.0)]
+    t_end = duration - STATIC_END - 3
+    for k, tc in enumerate(np.linspace(t3 + 3, t_end - 2, 6)):
+        pans += (1.1 if k % 2 == 0 else -1.1) * np.exp(-0.5 * ((t - tc) / 2.5) ** 2)
+
+    ramp = lowpass(np.clip(walk + spinning, 0, 1).astype(float), 0.5)  # no step in tremor level
+    q = hand_attitude(t, yaw + pans + spin, gait, ramp, phase, rng, pitch0=pitch)
+    xyz = np.stack([px, py, pz], 1)
+    v = L / max(1e-6, (walk > 0.5).sum() / RATE)
+    return t, xyz, q, L, v, duration
+
+
+def floor_below(bvh, x, y, z_hint):
+    """Height of the floor under (x, y), searching down from 1 m above ``z_hint`` (multi-storey)."""
+    hit = bvh.ray_cast(Vector((x, y, z_hint + 1.0)), Vector((0, 0, -1)), 4.0)
+    return hit[0].z if hit[0] is not None else z_hint
+
+
+def generate_house(seed, bvh, speed=0.35, stair_speed=0.25):
+    """Full-coverage scan of the two-storey house (house.HOUSE_TOUR): every room on both floors,
+    up and down the stairs, back to the start for loop closure.
+
+    Walking: the device nods slowly between ~25 deg up and ~35 deg down (period 8 s) and sways
+    +/-35 deg left/right (period 11 s), so the upright Mid-360 and the cameras see floors, walls,
+    ceilings and the clutter; at each ``("spin", s)`` stop the operator turns 360 deg on the spot
+    while nodding. On the stairs the device is held steady, slightly down, at a slower pace.
+    The hold height follows the floor under the operator (ground floor, stairs, first floor)."""
+    import house
+    rng = np.random.default_rng(seed)
+    pts, spins = [], {}
+    for item in house.HOUSE_TOUR:
+        if isinstance(item[0], str):
+            spins[len(pts) - 1] = float(item[1])
+        else:
+            pts.append(item)
+    s_path, xy = smooth_path(pts, step=0.02, sigma=0.3)
+    L = s_path[-1]
+    # Arc length of each spin waypoint (nearest point on the smoothed path).
+    knots = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(np.array(pts), axis=0).T))])
+    knots *= L / knots[-1]
+    stops = sorted((float(knots[i]), d) for i, d in spins.items())
+    zx0, zx1, zy0, zy1 = house.STAIR_ZONE
+    on_stair = (xy[:, 0] > zx0) & (xy[:, 0] < zx1) & (xy[:, 1] > zy0) & (xy[:, 1] < zy1)
+
+    dt = 1.0 / RATE
+    s_parts = [np.zeros(int(STATIC_START * RATE))]
+    spin_parts = [np.zeros(len(s_parts[0]))]
+    walk_parts = [np.zeros(len(s_parts[0]))]
+    marks = [0.0] + [m for m, _ in stops] + [L]
+    turns = 0
+    for k in range(len(marks) - 1):
+        a, b = marks[k], marks[k + 1]
+        # Time per metre: slower where the path is on the stairs.
+        seg = np.linspace(a, b, 400)
+        stair_frac = np.interp(seg, s_path, on_stair.astype(float)).mean()
+        v = speed * (1 - stair_frac) + stair_speed * stair_frac
+        T = (b - a) / v + RAMP
+        tt = np.arange(0, T, dt)
+        r = _smoothstep(np.minimum(tt / RAMP, (T - tt) / RAMP))
+        sg = np.cumsum(r) * dt
+        s_parts.append(a + sg * (b - a) / sg[-1])
+        spin_parts.append(np.full(len(tt), 2 * math.pi * turns))
+        walk_parts.append(r)
+        if k < len(stops):
+            dur = stops[k][1]
+            ts = np.arange(0, dur, dt)
+            s_parts.append(np.full(len(ts), b))
+            spin_parts.append(2 * math.pi * (turns + _smoothstep((ts - 0.5) / (dur - 1.0))))
+            walk_parts.append(np.zeros(len(ts)))
+            turns += 1
+    tail = int(STATIC_END * RATE)
+    s_parts.append(np.full(tail, L)); walk_parts.append(np.zeros(tail))
+    spin_parts.append(np.full(tail, 2 * math.pi * turns))
+    s, walk, spin = (np.concatenate(p) for p in (s_parts, walk_parts, spin_parts))
+    spinning = np.gradient(spin) != 0
+    n = len(s)
+    t = np.arange(n) / RATE
+    duration = t[-1]
+
+    px = lowpass(lowpass(np.interp(s, s_path, xy[:, 0]), 0.25), 0.25)
+    py = lowpass(lowpass(np.interp(s, s_path, xy[:, 1]), 0.25), 0.25)
+    tang = np.gradient(xy, axis=0)
+    yaw_path = np.unwrap(np.arctan2(tang[:, 1], tang[:, 0]))
+    yaw = lowpass(lowpass(np.interp(s, s_path, yaw_path), 1.2), 1.2)
+    stair = lowpass(np.interp(s, s_path, on_stair.astype(float)), 1.0)
+    level = 1 - stair
+
+    gait = walk
+    phase = 2 * math.pi * 1.9 * t
+    left = np.stack([-np.sin(yaw), np.cos(yaw)], 1)
+    sway = 0.02 * np.sin(phase / 2) * gait
+    px += left[:, 0] * sway
+    py += left[:, 1] * sway
+    # Floor under the operator, followed sample by sample so the stairs carry it up and down.
+    floor, z = [], 0.0
+    for x, y in zip(px[::50], py[::50]):
+        z = floor_below(bvh, x, y, z)
+        floor.append(z)
+    floor = lowpass(np.interp(t, t[::50], np.array(floor)), 0.6)
+    pz = floor + HOLD_HEIGHT + 0.025 * np.sin(phase) * gait + 0.01 * np.sin(2 * math.pi * 0.13 * t)
+
+    nod = math.radians(5) + math.radians(30) * np.sin(2 * math.pi * t / 8.0)
+    pitch = lowpass(level * nod + stair * math.radians(12), 0.5)
+    look = math.radians(35) * np.sin(2 * math.pi * t / 11.0) * gait * level
+    ramp = lowpass(np.clip(walk + spinning, 0, 1).astype(float), 0.5)
+    q = hand_attitude(t, yaw + lowpass(look, 0.5) + spin, gait, ramp, phase, rng, pitch0=pitch)
+    xyz = np.stack([px, py, pz], 1)
+    v = L / max(1e-6, (walk > 0.5).sum() / RATE)
+    return t, xyz, q, L, v, duration, floor
 
 
 # Pillar scan: (hold height of base_link, orbit radius) per lap around the column.
@@ -203,15 +420,20 @@ def generate_orbit(seed, speed=0.3, laps=ORBIT_LAPS, center=(0.0, 0.0)):
     return t, np.stack([px, py, pz], 1), q, L, speed, duration
 
 
-def check_clearance(bvhs, xyz):
+def check_clearance(bvhs, xyz, floor=None):
+    """Device (and the hand/arm below it) at least CLEARANCE from anything above the floor.
+    ``floor``: floor height per sample (multi-storey walks); default ground at z = 0, and the
+    point 0.8 m below the device is then checked too (legs are not modelled on stairs)."""
     bad = []
+    drops = (0.0, -0.4, -0.8) if floor is None else (0.0, -0.4)
     for i in range(0, len(xyz), 200):
         x, y, z = xyz[i]
+        fz = 0.0 if floor is None else floor[i]
         for name, bvh in bvhs.items():
-            for dz in (0.0, -0.4, -0.8):
+            for dz in drops:
                 p = Vector((x, y, z + dz))
                 loc, _, _, dist = bvh.find_nearest(p, 2.0)
-                if loc is not None and dist < CLEARANCE and loc.z > 0.15:
+                if loc is not None and dist < CLEARANCE and loc.z > fz + 0.15:
                     bad.append((i / RATE, name, round(dist, 2), tuple(round(c, 1) for c in loc)))
     return bad
 
@@ -252,10 +474,12 @@ def write_preview(run, variant, t, xyz, q, profile):
 def main():
     args = C.parse_args(lambda p: (
         p.add_argument("--out", required=True),
-        p.add_argument("--variant", default="day1", choices=["day1", "day2", "pillar"]),
+        p.add_argument("--variant", default="day1", choices=["day1", "day2", "pillar", "room", "house"]),
         p.add_argument("--duration", type=float, default=90.0),
         p.add_argument("--speed", type=float, default=0.3, help="pillar orbit walking speed (m/s)"),
         p.add_argument("--seed", type=int, default=3),
+        p.add_argument("--pattern", default="loops", choices=["loops", "full"],
+                       help="room: 2 level laps (loops) or full floor-to-ceiling coverage (full)"),
         p.add_argument("--no-preview", action="store_true"),
     ))
     run = C.run_dir(args.out)
@@ -263,10 +487,17 @@ def main():
     if args.variant == "pillar":
         bvhs = {"pillar": world_bvh(run, "pillar")}
         t, xyz, q, L, v, args.duration = generate_orbit(args.seed, args.speed)
+    elif args.variant == "house":
+        bvhs = {"house": world_bvh(run, "house")}
+        t, xyz, q, L, v, args.duration, floor = generate_house(args.seed, bvhs["house"])
+    elif args.variant == "room":
+        bvhs = {"room": world_bvh(run, "room")}
+        gen = generate_room_full if args.pattern == "full" else generate_room
+        t, xyz, q, L, v, args.duration = gen(args.seed, bvhs["room"])
     else:
         bvhs = {v: world_bvh(run, v) for v in ("day1", "day2") if (run / "world" / f"mesh_{v}.npz").exists()}
         t, xyz, q, L, v = generate(args.duration, args.seed, bvhs[args.variant])
-    bad = check_clearance(bvhs, xyz)
+    bad = check_clearance(bvhs, xyz, floor if args.variant == "house" else None)
     if bad:
         for b in bad[:20]:
             print("[walk] clearance violation", b)

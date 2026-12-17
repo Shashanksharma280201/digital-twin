@@ -42,15 +42,33 @@ LUM_BGR = LUM_RGB[::-1]
 
 @dataclass
 class Keyframe:
-    bgr: np.ndarray  # uint8 HxWx3
+    src: object  # uint8 HxWx3 BGR, or a callable that decodes it again on every call (see ``bgr``)
     T_wc: np.ndarray  # world <- camera (OpenCV optical)
     sharp: float  # sharpness relative to the running median (0.3 .. 2)
     stamp: float = float("nan")  # camera time on the trajectory clock (offset applied)
+    cam: int = 0  # which rig camera (index into Rig.cameras)
+    K: np.ndarray | None = None  # this camera's intrinsics; None = the K passed to the functions
+    hw: tuple | None = None  # image (height, width); filled in from ``src`` when it is an array
+
+    def __post_init__(self):
+        if self.hw is None and isinstance(self.src, np.ndarray):
+            self.hw = self.src.shape[:2]
+
+    @property
+    def bgr(self) -> np.ndarray:
+        """The image. A keyframe read from a bag keeps only the compressed message and decodes it
+        here, so thousands of keyframes fit in memory (a decoded 1280x720 frame is 2.8 MB)."""
+        return self.src() if callable(self.src) else self.src
+
+
+def intrinsics(f: Keyframe, K: np.ndarray) -> np.ndarray:
+    return f.K if f.K is not None else K
 
 
 def select_keyframes(frames, tr, T_lidar_optical, time_offset=0.0, min_move=0.05, min_turn=4.0,
-                     blur_skip=0.6, holdout=0, stats=None):
-    """Keyframes by camera motion, blurred frames skipped. ``frames`` yields ``(stamp, bgr or callable)``."""
+                     blur_skip=0.6, holdout=0, stats=None, cam=0, K=None):
+    """Keyframes by camera motion, blurred frames skipped. ``frames`` yields ``(stamp, bgr or callable)``.
+    ``cam``, ``K``: the camera's index and intrinsics, stored on each keyframe."""
     stats = stats if stats is not None else {}
     for k in ("frames", "used", "blurred", "still"):
         stats.setdefault(k, 0)
@@ -69,9 +87,8 @@ def select_keyframes(frames, tr, T_lidar_optical, time_offset=0.0, min_move=0.05
             if moved < min_move and turned < min_turn:
                 stats["still"] += 1
                 continue
-        if callable(bgr):
-            bgr = bgr()
-        sh = sharpness(bgr)
+        img = bgr() if callable(bgr) else bgr
+        sh = sharpness(img)
         recent.append(sh)
         med = float(np.median(recent))
         if len(recent) > 5 and sh < blur_skip * med:
@@ -79,7 +96,9 @@ def select_keyframes(frames, tr, T_lidar_optical, time_offset=0.0, min_move=0.05
             continue
         last = T_wc
         stats["used"] += 1
-        yield Keyframe(bgr, T_wc, float(np.clip(sh / max(med, 1e-6), 0.3, 2.0)), t)
+        # A loader that can be called again later (``reusable``) is kept instead of the pixels.
+        src = bgr if callable(bgr) and getattr(bgr, "reusable", False) else img
+        yield Keyframe(src, T_wc, float(np.clip(sh / max(med, 1e-6), 0.3, 2.0)), t, cam, K, img.shape[:2])
 
 
 def grey(bgr: np.ndarray, dev) -> torch.Tensor:
@@ -168,7 +187,7 @@ def _model(pts: torch.Tensor, kf: list[Keyframe], K: np.ndarray, max_depth: floa
 
     col = GpuColourer(pts, K, max_depth, sharpen=sharpen, dev=pts.device)
     for f in kf:
-        col.add(f.bgr, f.T_wc, f.sharp)
+        col.add(f.bgr, f.T_wc, f.sharp, K=intrinsics(f, K))
     rgb = col.acc / col.weight.clamp_min(1e-9)[:, None]
     return rgb @ torch.tensor(LUM_RGB, device=pts.device), col.weight > 0
 
@@ -192,11 +211,12 @@ def align_keyframes(xyz: torch.Tensor, kf: list[Keyframe], K: np.ndarray, max_de
         old = [f.T_wc for f in kf]
         rots = []
         for j, f in enumerate(kf):
-            h, w = f.bgr.shape[:2]
-            u, v, z = gpu.project(pts, f.T_wc, K)
+            h, w = f.hw
+            Kf = intrinsics(f, K)
+            u, v, z = gpu.project(pts, f.T_wc, Kf)
             vis = gpu.visible(u, v, z, w, h, max_depth, cell=8)[0]
             vis = vis[seen[vis]]
-            T_new, rep = refine_frame(pts[vis], val[vis], grey(f.bgr, dev), f.T_wc, K)
+            T_new, rep = refine_frame(pts[vis], val[vis], grey(f.bgr, dev), f.T_wc, Kf)
             if rep is not None:
                 rots.append(rep["rot_deg"])
                 kf[j] = replace(f, T_wc=T_new)
@@ -232,15 +252,31 @@ def thin(kf: list[Keyframe], min_move: float, min_turn: float) -> list[int]:
     return keep
 
 
-def corrections(before: list[Keyframe], after: list[Keyframe]) -> tuple[np.ndarray, np.ndarray]:
-    """Keyframe times and camera-frame corrections ``D`` (n,4,4): ``T_after = T_before @ D``."""
+def corrections(before: list[Keyframe], after: list[Keyframe]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Keyframe times, cameras and camera-frame corrections ``D`` (n,4,4): ``T_after = T_before @ D``."""
     stamps = np.array([f.stamp for f in before])
+    cams = np.array([f.cam for f in before])
     D = np.stack([np.linalg.inv(b.T_wc) @ a.T_wc for b, a in zip(before, after)])
-    return stamps, D
+    return stamps, cams, D
 
 
-def apply_corrections(kf: list[Keyframe], stamps: np.ndarray, D: np.ndarray) -> list[Keyframe]:
-    """Each keyframe gets the correction interpolated at its time (Slerp; nearest beyond the ends)."""
+def apply_corrections(kf: list[Keyframe], stamps: np.ndarray, D: np.ndarray,
+                      cams: np.ndarray | None = None) -> list[Keyframe]:
+    """Each keyframe gets its camera's correction interpolated at its time (Slerp; nearest beyond the
+    ends). A camera with no saved corrections keeps its poses."""
+    cams = np.zeros(len(stamps), int) if cams is None else np.asarray(cams)
+    out = list(kf)
+    for c in sorted({f.cam for f in kf}):
+        idx = [i for i, f in enumerate(kf) if f.cam == c]
+        sel = cams == c
+        if not sel.any():
+            continue
+        for i, g in zip(idx, _apply_one([kf[i] for i in idx], stamps[sel], D[sel])):
+            out[i] = g
+    return out
+
+
+def _apply_one(kf: list[Keyframe], stamps: np.ndarray, D: np.ndarray) -> list[Keyframe]:
     order = np.argsort(stamps, kind="stable")
     stamps, D = stamps[order], D[order]
     uniq = np.concatenate([[True], np.diff(stamps) > 0])
@@ -260,11 +296,12 @@ def apply_corrections(kf: list[Keyframe], stamps: np.ndarray, D: np.ndarray) -> 
     return out
 
 
-def alignment_key(traj_path: Path, T_lidar_optical: np.ndarray, time_offset: float) -> str:
-    """What a saved alignment depends on: the trajectory file, the camera mount and the clock offset."""
+def alignment_key(traj_path: Path, T_lidar_optical: np.ndarray, time_offset) -> str:
+    """What a saved alignment depends on: the trajectory file, the camera mount(s) and the clock
+    offset(s) (arrays of any shape, e.g. one per camera)."""
     h = hashlib.sha1(Path(traj_path).read_bytes())
     h.update(np.round(np.asarray(T_lidar_optical, float), 9).tobytes())
-    h.update(repr(round(float(time_offset), 9)).encode())
+    h.update(np.round(np.asarray(time_offset, float), 9).tobytes())
     return h.hexdigest()
 
 
@@ -281,22 +318,33 @@ def align_with_cache(xyz: torch.Tensor, kf: list[Keyframe], K: np.ndarray, max_d
         return kf, {}
     if not np.isfinite([f.stamp for f in kf]).all():  # no times: nothing to interpolate by
         return align_keyframes(xyz, kf, K, max_depth)
+    ncam = len({f.cam for f in kf})
     if cache is not None and Path(cache).exists():
         with np.load(cache) as z:
-            if str(z["key"]) == key and int(z["width"]) >= kf[0].bgr.shape[1]:
+            cams = z["cams"] if "cams" in z else np.zeros(len(z["stamps"]), int)
+            if (str(z["key"]) == key and int(z["width"]) >= kf[0].hw[1]
+                    and {f.cam for f in kf} <= set(cams.tolist())):
                 log.info("align: reusing %s", cache)
-                return apply_corrections(kf, z["stamps"], z["D"]), {"reused": str(cache), "keyframes": len(z["stamps"])}
-    idx = thin(kf, min_move, min_turn)
+                return (apply_corrections(kf, z["stamps"], z["D"], cams),
+                        {"reused": str(cache), "keyframes": len(z["stamps"])})
+    idx = [i for c in sorted({f.cam for f in kf})
+           for i in (lambda sel: [sel[j] for j in thin([kf[k] for k in sel], min_move, min_turn)])(
+               [k for k, f in enumerate(kf) if f.cam == c])]
     sub = [kf[i] for i in idx]
     done, report = align_keyframes(xyz, sub, K, max_depth)
-    stamps, D = corrections(sub, done)
+    stamps, cams, D = corrections(sub, done)
     if cache is not None:
-        np.savez(cache, stamps=stamps, D=D, key=np.array(key), width=np.array(kf[0].bgr.shape[1]))
+        np.savez(cache, stamps=stamps, cams=cams, D=D, key=np.array(key), width=np.array(kf[0].hw[1]))
         report["saved"] = str(cache)
     report["aligned_keyframes"] = len(sub)
+    if ncam > 1:
+        report["cameras"] = ncam
     if len(sub) == len(kf):
-        return done, report
-    return apply_corrections(kf, stamps, D), report
+        out = list(kf)
+        for i, f in zip(idx, done):
+            out[i] = f
+        return out, report
+    return apply_corrections(kf, stamps, D, cams), report
 
 
 def solve_gains(xyz: torch.Tensor, kf: list[Keyframe], K: np.ndarray, max_depth: float = 15.0,
@@ -307,8 +355,8 @@ def solve_gains(xyz: torch.Tensor, kf: list[Keyframe], K: np.ndarray, max_depth:
     pts = xyz[torch.randperm(len(xyz), device=dev)[:n]]
     F, P, O = [], [], []
     for j, f in enumerate(kf):
-        h, w = f.bgr.shape[:2]
-        u, v, z = gpu.project(pts, f.T_wc, K)
+        h, w = f.hw
+        u, v, z = gpu.project(pts, f.T_wc, intrinsics(f, K))
         idx, ui, vi, _ = gpu.visible(u, v, z, w, h, max_depth, cell=16)
         obs = torch.as_tensor(f.bgr, device=dev)[vi, ui].flip(-1).float()
         ok = (obs.min(1).values > 8) & (obs.max(1).values < 243)  # not black, not clipped

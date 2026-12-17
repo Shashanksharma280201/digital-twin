@@ -179,11 +179,14 @@ def build(session: Session, topic: str = POINTS_TOPIC, voxel: float = 0.05, desk
 
 def fuse(session: Session, voxel: float = 0.02, mesh_voxel: float = 0.02, trunc: float | None = None,
          min_weight: float = 3.0, self_zone: float = 0.8, max_range: float = 30.0, mesh: bool = True,
-         min_fragment: int = 2000, min_hits: int = 3) -> dict:
+         min_fragment: int = 2000, min_hits: int = 3, max_tile_voxels: int = 150_000_000,
+         fill_voxel: float | None = 0.05, fill_min_weight: float = 2.0) -> dict:
     """GPU: deskew every cached scan once, building the voxel map and the TSDF mesh together.
 
     Writes map.laz (``voxel`` centroids) and mesh.ply (marching cubes on the averaged TSDF, small
     disconnected fragments removed). ``self_zone`` drops returns from the operator and the rig.
+    The mesh is built tile by tile, so a whole site keeps ``mesh_voxel``; holes where too few
+    returns landed are filled from a coarser ``fill_voxel`` pass (None: no filling).
 
     Each voxel counts once in the map, so a voxel holding one stray return weighs as much as one
     holding a thousand good ones. Voxels with fewer than ``min_hits`` returns go to map_loose.laz,
@@ -200,7 +203,6 @@ def fuse(session: Session, voxel: float = 0.02, mesh_voxel: float = 0.02, trunc:
     cache = ScanCache(cache_dir(session))
     gt = gpu.GpuTrajectory(tr)
     dev = gt.dev
-    trunc = trunc or 3 * mesh_voxel
 
     def batches(every=1):
         for sel, st, pts in cache.batches(every=every):
@@ -209,37 +211,98 @@ def fuse(session: Session, voxel: float = 0.02, mesh_voxel: float = 0.02, trunc:
             if keep.any():
                 yield gpu.to_world(gt, st[keep], pts[keep])
 
-    tsdf = None
-    if mesh:
-        sample = torch_cat_cpu(xyz for xyz, _, _ in batches(every=20))
-        lo, hi = np.percentile(sample, 0.05, axis=0) - trunc, np.percentile(sample, 99.95, axis=0) + trunc
-        tsdf = gpu.Tsdf(lo, hi, mesh_voxel, trunc, dev)
     vm = gpu.VoxelMap(voxel, dev)
-    for xyz, origin, inten in batches():
+    for xyz, _, inten in batches():
         vm.add(xyz, inten)
-        if tsdf is not None:
-            tsdf.integrate(xyz, origin)
-    pts, inten, counts = vm.result()
+    map_xyz, map_inten, counts = vm.result()
+    del vm
     loose = counts < min_hits
-    write_laz(session.products / "map_loose.laz", pts[loose], inten[loose], extra={"hits": counts[loose].astype(np.uint32)})
-    write_laz(session.map_path, pts[~loose], inten[~loose], extra={"hits": counts[~loose].astype(np.uint32)})
+    write_laz(session.products / "map_loose.laz", map_xyz[loose], map_inten[loose],
+              extra={"hits": counts[loose].astype(np.uint32)})
+    write_laz(session.map_path, map_xyz[~loose], map_inten[~loose], extra={"hits": counts[~loose].astype(np.uint32)})
     stats = {"map_points": int((~loose).sum()), "map_loose_points": int(loose.sum())}
-    if tsdf is not None:
+    if mesh:
         import open3d as o3d
 
-        verts, faces = tsdf.mesh(min_weight)
-        m = o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(verts), o3d.utility.Vector3iVector(faces))
-        clusters, sizes, _ = m.cluster_connected_triangles()
-        clusters, sizes = np.asarray(clusters), np.asarray(sizes)
-        m.remove_triangles_by_mask(sizes[clusters] < min_fragment)
-        m.remove_unreferenced_vertices()
+        sample = torch_cat_cpu(xyz for xyz, _, _ in batches(every=20))
+        m, removed, ntiles = _tsdf_mesh(batches, sample, dev, mesh_voxel, trunc or 3 * mesh_voxel, min_weight,
+                                        min_fragment, max_tile_voxels)
+        stats |= {"mesh_triangles_fine": len(m.triangles), "fragments_removed": removed, "tsdf_voxel": mesh_voxel,
+                  "tsdf_tiles": ntiles}
+        if fill_voxel:
+            # Sparsely seen surfaces (floor under furniture, ground and fences far off) have too few
+            # returns per 2 cm voxel to pass min_weight and stay open. A coarser pass sees them, and
+            # its triangles go in only where the fine mesh has no surface within 1.5 coarse voxels.
+            coarse, _, _ = _tsdf_mesh(batches, sample, dev, fill_voxel, 3 * fill_voxel, fill_min_weight,
+                                      min_fragment, max_tile_voxels)
+            m, added = _fill_holes(m, coarse, 1.5 * fill_voxel)
+            stats |= {"fill_voxel": fill_voxel, "fill_triangles": added}
         m.compute_vertex_normals()
         o3d.io.write_triangle_mesh(str(session.products / "mesh.ply"), m)
-        stats |= {"mesh_vertices": len(m.vertices), "mesh_triangles": len(m.triangles),
-                  "fragments_removed": int((sizes < min_fragment).sum()), "tsdf_voxel": tsdf.voxel}
+        stats |= {"mesh_vertices": len(m.vertices), "mesh_triangles": len(m.triangles)}
     stats["seconds"] = round(time.time() - t_start, 1)
     log.info("fuse: %s", stats)
     return stats
+
+
+def _tsdf_mesh(batches, sample, dev, voxel, trunc, min_weight, min_fragment, max_tile_voxels):
+    """TSDF mesh of every scan, tile by tile (``gpu.tsdf_tiles``), seams welded, small fragments
+    dropped -> (open3d mesh, fragments removed, tiles meshed)."""
+    import open3d as o3d
+
+    from . import gpu
+
+    lo, hi = np.percentile(sample, 0.05, axis=0) - trunc, np.percentile(sample, 99.95, axis=0) + trunc
+    parts, ntiles = [], 0
+    for tlo, tdims in gpu.tsdf_tiles(lo, hi, voxel, max_tile_voxels):
+        thi = tlo + (tdims - 1) * voxel
+        if ((sample >= tlo - trunc) & (sample <= thi + trunc)).all(1).sum() < 50:
+            continue  # nothing was seen there
+        ntiles += 1
+        tsdf = gpu.Tsdf(tlo, None, voxel, trunc, dev, dims=tdims)
+        for xyz, origin, _ in batches():
+            tsdf.integrate(xyz, origin)
+        try:
+            parts.append(tsdf.mesh(min_weight))
+        except (ValueError, RuntimeError):  # no surface in this tile
+            pass
+        del tsdf
+        if dev.type == "cuda":
+            import torch
+
+            torch.cuda.empty_cache()
+    off = np.cumsum([0] + [len(v) for v, _ in parts])
+    verts = np.concatenate([v for v, _ in parts]) if parts else np.empty((0, 3))
+    faces = np.concatenate([f + o for (_, f), o in zip(parts, off)]) if parts else np.empty((0, 3), int)
+    m = o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(verts), o3d.utility.Vector3iVector(faces))
+    m.merge_close_vertices(voxel * 1e-3)  # weld the seams between tiles
+    m.remove_duplicated_triangles()
+    m.remove_degenerate_triangles()
+    if len(m.triangles) == 0:
+        return m, 0, ntiles
+    clusters, sizes, _ = m.cluster_connected_triangles()
+    clusters, sizes = np.asarray(clusters), np.asarray(sizes)
+    m.remove_triangles_by_mask(sizes[clusters] < min_fragment)
+    m.remove_unreferenced_vertices()
+    return m, int((sizes < min_fragment).sum()), ntiles
+
+
+def _fill_holes(fine, coarse, gap: float):
+    """``fine`` plus the triangles of ``coarse`` whose corners are all further than ``gap`` from it."""
+    import open3d as o3d
+
+    Vf, Ff = np.asarray(fine.vertices), np.asarray(fine.triangles)
+    Vc, Fc = np.asarray(coarse.vertices), np.asarray(coarse.triangles)
+    if len(Fc) == 0 or len(Ff) == 0:
+        return (fine if len(Ff) else coarse), (0 if len(Ff) else len(Fc))
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(o3d.core.Tensor(Vf.astype(np.float32)), o3d.core.Tensor(Ff.astype(np.uint32)))
+    d = scene.compute_distance(o3d.core.Tensor(Vc.astype(np.float32))).numpy()
+    add = (d[Fc] > gap).all(1)
+    m = o3d.geometry.TriangleMesh(o3d.utility.Vector3dVector(np.concatenate([Vf, Vc])),
+                                  o3d.utility.Vector3iVector(np.concatenate([Ff, Fc[add] + len(Vf)])))
+    m.remove_unreferenced_vertices()
+    return m, int(add.sum())
 
 
 def torch_cat_cpu(tensors) -> np.ndarray:
@@ -313,24 +376,72 @@ def diff(ref: Session, cur: Session, voxel: float = 0.05, use_m3c2: bool = False
     return summary
 
 
-def _align_cache(session: Session) -> dict:
+def _cameras(session: Session, names=None) -> list:
+    """(index, Camera) for the rig's cameras, or the ones named in ``names``."""
+    cams = list(enumerate(session.rig.cameras))
+    if names:
+        known = {c.name for _, c in cams}
+        missing = [n for n in names if n not in known]
+        if missing:
+            raise ValueError(f"unknown camera(s) {missing}; rig has {sorted(known)}")
+        cams = [(i, c) for i, c in cams if c.name in names]
+    return cams
+
+
+def _align_cache(session: Session, names=None) -> dict:
     """Where the camera alignment is saved, and what it must match to be reused."""
     from .viewalign import alignment_key
 
-    rig = session.rig
+    cams = _cameras(session, names)
     return {"align_cache": session.products / "camera_align.npz",
-            "align_key": alignment_key(session.traj_path, rig.lidar_to_optical, rig.camera_time_offset)}
+            "align_key": alignment_key(session.traj_path, np.stack([c.T_lidar_optical for _, c in cams]),
+                                       [c.time_offset for _, c in cams] + [i for i, _ in cams])}
+
+
+def _rig_keyframes(session: Session, stack, tr, source: str, svo_scale: float, min_move: float, min_turn: float,
+                   blur_skip: float, holdout: int, image_topic: str, info_topic: str, names=None):
+    """Keyframes of every (selected) rig camera, each tagged with its camera index and K.
+
+    The ZED camera reads the session's SVO2 when ``source`` is ``svo``; other cameras (and the ZED
+    with ``bag``) read their image topics. Returns ``(keyframes, K of the first camera, stats)``.
+    """
+    from .viewalign import select_keyframes
+
+    rig = session.rig
+    kf, K0, stats = [], None, {}
+    cams = _cameras(session, names)
+    for i, c in cams:
+        if not rig.camera_list:  # single camera: the topics given on the command line
+            c.image_topic, c.info_topic = image_topic, info_topic
+        st: dict = {}
+        if source == "svo" and c.image_topic == IMAGE_TOPIC:
+            from .io.svo import Svo
+
+            svo = stack.enter_context(Svo(session.path / "zed.svo2", svo_scale))
+            K, frames = svo.K, svo.images(lazy=True)
+        else:
+            bag = stack.enter_context(Bag(session.bag))
+            K, frames = bag.camera_info(c.info_topic).K, bag.images(c.image_topic, lazy=True)
+        kf += list(select_keyframes(frames, tr, c.T_lidar_optical, c.time_offset, min_move, min_turn, blur_skip,
+                                    holdout, st, cam=i, K=K))
+        K0 = K if K0 is None else K0
+        stats[c.name] = st
+    if len(stats) == 1:
+        return kf, K0, next(iter(stats.values()))
+    total = {k: sum(st[k] for st in stats.values()) for k in ("frames", "used", "blurred", "still")}
+    return kf, K0, total | {"cameras": stats}
 
 
 def colorize(session: Session, image_topic: str = IMAGE_TOPIC, info_topic: str = CAMERA_INFO_TOPIC,
              every: int = 1, max_depth: float = 15.0, source: str = "auto", svo_scale: float = 0.5,
              blur_skip: float = 0.6, sharpen: float = 2.0, use_gpu: bool = True, exposure: bool = True,
-             align: bool = True) -> Path:
+             align: bool = True, cameras=None) -> Path:
     """LiDAR map (+ mesh) + camera -> true-colour map (products/map_rgb.laz) and coloured mesh.ply.
 
     ``align`` (GPU path): refine every keyframe's camera pose photometrically and solve exposure /
     white balance over all keyframes together (``viewalign``) before colouring. The alignment saved
     by ``dtp texture`` (products/camera_align.npz) is reused when it matches this trajectory.
+    ``cameras``: names of the rig cameras to use (default all; GPU path).
 
     ``source``: ``svo`` (the session's zed.svo2, every frame), ``bag`` (the image topic) or ``auto``
     (svo when present). GPU path (PyTorch): keyframes by camera motion, exposure compensation,
@@ -351,24 +462,23 @@ def colorize(session: Session, image_topic: str = IMAGE_TOPIC, info_topic: str =
     except ImportError:
         use_gpu = False
     with ExitStack() as stack:
-        if source == "svo":
-            from .io.svo import Svo
-
-            svo = stack.enter_context(Svo(svo_path, svo_scale))
-            K, frames = svo.K, svo.images(lazy=use_gpu)
-        else:
-            bag = stack.enter_context(Bag(session.bag))
-            K, frames = bag.camera_info(info_topic).K, bag.images(image_topic, lazy=use_gpu)
         if use_gpu:
             import open3d as o3d
 
-            from .colour import GpuColourer, colour_frames
+            from .colour import GpuColourer, colour_keyframes
 
+            kf, K, stats = _rig_keyframes(session, stack, tr, source, svo_scale, 0.05, 4.0, blur_skip, 0,
+                                          image_topic, info_topic, cameras)
             m = o3d.io.read_triangle_mesh(str(mesh_path)) if mesh_path.exists() else None
             verts = np.asarray(m.vertices) if m is not None else np.empty((0, 3))
-            col = GpuColourer(np.concatenate([xyz, verts]), K, max_depth, sharpen=3.0, exposure=exposure)
-            stats = colour_frames(col, frames, tr, T_lo, rig.camera_time_offset, blur_skip=blur_skip,
-                                  align=align, joint_gains=align and exposure, **_align_cache(session))
+            from . import gpu
+
+            occ = gpu.MeshDepth(verts, np.asarray(m.triangles)) if m is not None and len(m.triangles) else None
+            col = GpuColourer(np.concatenate([xyz, verts]), K, max_depth, sharpen=3.0, exposure=exposure,
+                              occluder=occ)
+            stats = colour_keyframes(col, kf, align=align, joint_gains=align and exposure, stats=stats,
+                                     **_align_cache(session, cameras))
+            del kf
             rgb_all, seen_all = col.result()
             rgb, seen = rgb_all[:len(xyz)], seen_all[:len(xyz)]
             if m is not None:
@@ -377,6 +487,15 @@ def colorize(session: Session, image_topic: str = IMAGE_TOPIC, info_topic: str =
                 stats["mesh_coloured_pct"] = round(100 * float(seen_all[len(xyz):].mean()), 1)
         else:
             from collections import deque
+
+            if source == "svo":
+                from .io.svo import Svo
+
+                svo = stack.enter_context(Svo(svo_path, svo_scale))
+                K, frames = svo.K, svo.images()
+            else:
+                bag = stack.enter_context(Bag(session.bag))
+                K, frames = bag.camera_info(info_topic).K, bag.images(image_topic)
 
             acc = colmap_mod.ColorAccumulator(xyz, K, max_depth, sharpen=sharpen)
             recent = deque(maxlen=31)
@@ -401,60 +520,105 @@ def colorize(session: Session, image_topic: str = IMAGE_TOPIC, info_topic: str =
     return out
 
 
+def _frames_seeing(kf, K, points: np.ndarray, max_depth: float, margin: float = 0.1):
+    """Keyframes in whose view any of ``points`` falls (in front, within ``max_depth``, inside the
+    image with a ``margin`` fraction to spare). No occlusion test: cheap, and only ever keeps more."""
+    import torch
+
+    from . import gpu
+
+    if len(points) == 0:
+        return []
+    dev = gpu.device()
+    P = torch.as_tensor(points[:: max(1, len(points) // 20000)], dtype=torch.float32, device=dev)
+    keep = []
+    for f in kf:
+        h, w = f.hw
+        Kf = f.K if getattr(f, "K", None) is not None else K
+        u, v, z = gpu.project(P, f.T_wc, Kf)
+        ok = (z > 0.05) & (z < max_depth) & (u > -margin * w) & (u < (1 + margin) * w) & \
+             (v > -margin * h) & (v < (1 + margin) * h)
+        if bool(ok.any()):
+            keep.append(f)
+    return keep
+
+
 def texture(session: Session, image_topic: str = IMAGE_TOPIC, info_topic: str = CAMERA_INFO_TOPIC,
             source: str = "auto", svo_scale: float = 1.0, cell: int = 7, max_depth: float = 15.0,
             sharpen: float = 4.0, min_move: float = 0.1, min_turn: float = 8.0, blur_skip: float = 0.6,
-            exposure: bool = True, holdout: int = 0, method: str = "best", align: bool = True) -> Path:
+            exposure: bool = True, holdout: int = 0, method: str = "best", align: bool = True,
+            cameras=None, max_texels: int = 45_000_000, subset: np.ndarray | None = None,
+            align_move: float | None = None, align_turn: float | None = None, mesh_path: Path | None = None):
     """Image-textured mesh from mesh.ply and the camera -> products/textured/mesh.obj (+ .mtl, .png).
+
+    ``cell``: texels across each triangle's atlas cell; lowered (with a warning) until the atlas has
+    at most ``max_texels``, which keeps texturing within an 8 GB GPU (~100 bytes per texel).
 
     ``method``: ``best`` colours each triangle from its best few views (``bestview``; sharp), ``blend``
     from a weighted blend of all views (``GpuColourer``; soft but forgiving). ``align`` refines every
     keyframe's camera pose photometrically first (``viewalign``) and saves the corrections to
     products/camera_align.npz for ``dtp colorize`` (not with ``holdout``, which scores against
-    frames a normal run uses). ``best`` always uses joint gains.
+    frames a normal run uses). ``best`` always uses joint gains. ``cameras``: names of the rig
+    cameras to use (default all).
+
+    ``align_move`` / ``align_turn``: spacing of the keyframes whose pose is refined (the others take
+    corrections interpolated in time); default the keyframe spacing (every keyframe).
+
+    ``mesh_path``: texture this mesh (in the session's frame) instead of products/mesh.ply.
+
+    ``subset``: texture only these triangles of mesh.ply (the whole mesh still hides what is behind
+    it) and return ``(cells, stats)``, cells (len(subset), cell, cell, 3) uint8, writing nothing:
+    ``dtp update`` needs only the triangles it takes from a new walk.
     """
     from contextlib import ExitStack
 
     import open3d as o3d
 
     from . import texture as texture_mod
-    from .colour import GpuColourer, colour_frames
+    from .colour import GpuColourer, colour_keyframes
 
     rig = session.rig
     tr = load_traj(session)
-    m = o3d.io.read_triangle_mesh(str(session.products / "mesh.ply"))
+    m = o3d.io.read_triangle_mesh(str(mesh_path or session.products / "mesh.ply"))
     verts, faces = np.asarray(m.vertices), np.asarray(m.triangles)
+    all_faces = faces
+    if subset is not None:
+        faces = all_faces[np.asarray(subset, dtype=np.int64)]
+    while cell > 3 and len(faces) * len(texture_mod.texel_barycentrics(cell)[1]) > max_texels:
+        cell -= 1
+        log.warning("texture: %d triangles, atlas cell lowered to %d texels to fit the GPU", len(faces), cell)
     side, rc = texture_mod.atlas_layout(len(faces), cell)
     xyz, flat = texture_mod.texel_positions(verts, faces, side, rc, cell)
     svo_path = session.path / "zed.svo2"
     if source == "auto":
         source = "svo" if svo_path.exists() and svo_path.stat().st_size > 1_000_000 else "bag"
+    if method not in ("best", "blend"):
+        raise ValueError(f"unknown texture method {method!r}")
     with ExitStack() as stack:
-        if source == "svo":
-            from .io.svo import Svo
+        kf, K, stats = _rig_keyframes(session, stack, tr, source, svo_scale, min_move, min_turn, blur_skip,
+                                      holdout, image_topic, info_topic, cameras)
+        from . import gpu
 
-            svo = stack.enter_context(Svo(svo_path, svo_scale))
-            K, frames = svo.K, svo.images(lazy=True)
-        else:
-            bag = stack.enter_context(Bag(session.bag))
-            K, frames = bag.camera_info(info_topic).K, bag.images(image_topic, lazy=True)
-        col = GpuColourer(xyz, K, max_depth, sharpen=sharpen, exposure=exposure)
+        if subset is not None:  # only frames that can see a taken triangle matter (each costs a depth render)
+            kf = _frames_seeing(kf, K, verts[faces].mean(1), max_depth)
+            stats["keyframes_seeing_subset"] = len(kf)
+
+        occ = gpu.MeshDepth(verts, all_faces)
+        col = GpuColourer(xyz, K, max_depth, sharpen=sharpen, exposure=exposure,
+                          occluder=occ if method == "blend" else None)
         if method == "blend":
-            stats = colour_frames(col, frames, tr, rig.lidar_to_optical, rig.camera_time_offset, min_move,
-                                  min_turn, blur_skip, holdout, align=align, joint_gains=align and exposure,
-                                  **(_align_cache(session) if not holdout else {}))
+            stats = colour_keyframes(col, kf, align=align, joint_gains=align and exposure, stats=stats,
+                                     **(_align_cache(session, cameras) if not holdout else {}))
             rgb, seen = col.result()
-        elif method == "best":
+        else:
             from . import bestview
-            from .viewalign import align_with_cache, gain_stats, select_keyframes, solve_gains
+            from .viewalign import align_with_cache, gain_stats, solve_gains
 
-            stats = {}
-            kf = list(select_keyframes(frames, tr, rig.lidar_to_optical, rig.camera_time_offset, min_move,
-                                       min_turn, blur_skip, holdout, stats))
             if align:
-                c = _align_cache(session) if not holdout else {}
+                c = _align_cache(session, cameras) if not holdout and subset is None else {}
                 kf, stats["align"] = align_with_cache(col.xyz, kf, K, max_depth, c.get("align_cache"),
-                                                      c.get("align_key", ""), min_move, min_turn)
+                                                      c.get("align_key", ""), align_move or min_move,
+                                                      align_turn or min_turn)
             import torch
 
             gains = solve_gains(col.xyz, kf, K, max_depth) if exposure else torch.ones((len(kf), 3), device=col.dev)
@@ -462,13 +626,20 @@ def texture(session: Session, image_topic: str = IMAGE_TOPIC, info_topic: str = 
             del col
             m.compute_triangle_normals()
             _, bary = texture_mod.texel_barycentrics(cell)
-            rgb, seen, more = bestview.best_view_colours(verts, faces, np.asarray(m.triangle_normals), xyz, bary,
-                                                         kf, gains, K, max_depth)
+            normals = np.asarray(m.triangle_normals)
+            if subset is not None:
+                normals = normals[np.asarray(subset, dtype=np.int64)]
+            rgb, seen, more = bestview.best_view_colours(verts, faces, normals, xyz, bary,
+                                                         kf, gains, K, max_depth, occluder=occ)
             stats |= more
-            del kf
-        else:
-            raise ValueError(f"unknown texture method {method!r}")
+        del kf
     atlas = texture_mod.fill_atlas(side, flat, rgb, seen)
+    if subset is not None:
+        nc = side // cell
+        stats |= {"method": method, "aligned": align, "texels": len(xyz), "cell": cell, "triangles": len(faces),
+                  "texels_seen_pct": round(100 * float(seen.mean()), 1) if len(seen) else 0.0,
+                  "seen_per_triangle": np.asarray(seen, float).reshape(len(faces), -1).mean(1)}
+        return atlas.reshape(nc, cell, nc, cell, 3).swapaxes(1, 2)[rc[:, 0], rc[:, 1]], stats
     out = session.products / "textured"
     out.mkdir(exist_ok=True)
     m.triangle_uvs = o3d.utility.Vector2dVector(texture_mod.triangle_uvs(len(faces), side, rc, cell))
@@ -476,7 +647,7 @@ def texture(session: Session, image_topic: str = IMAGE_TOPIC, info_topic: str = 
     m.textures = [o3d.geometry.Image(atlas)]
     path = out / "mesh.obj"
     o3d.io.write_triangle_mesh(str(path), m, write_vertex_colors=False)
-    stats |= {"method": method, "aligned": align, "texels": len(xyz), "atlas": side,
+    stats |= {"method": method, "aligned": align, "texels": len(xyz), "atlas": side, "cell": cell,
               "texels_seen_pct": round(100 * float(seen.mean()), 1)}
     (out / "texture.json").write_text(json.dumps(stats, indent=2))
     log.info("texture: %s -> %s", stats, path)

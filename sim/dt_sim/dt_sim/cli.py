@@ -44,8 +44,9 @@ def cmd_info(args) -> int:
         sim = run.load_rig()
         print(f"  rig_sim: profile {sim.profile}, camera {sim.camera.width}x{sim.camera.height} "
               f"fx {sim.camera.fx:.1f}")
-    from .camera import load_frames
-    print(f"  camera frames: {len(load_frames(run.camera_dir))}")
+    from .camera import camera_names, load_frames
+    for name in camera_names(run.camera_dir) or ["left"]:
+        print(f"  camera frames ({name}): {len(load_frames(run.camera_dir, name))}")
     for name in ("bag_info.json", "eval.json"):
         if (run.root / name).exists():
             print(f"  {name}: present")
@@ -64,7 +65,8 @@ def cmd_bag(args) -> int:
         shutil.rmtree(out)
     opts = BagOptions(profile=args.profile, variant=args.variant, camera=not args.no_camera,
                       duration=args.duration, seed=args.seed, ring_bias_mm=args.ring_bias_mm,
-                      epoch0=args.epoch0 if args.epoch0 is not None else EPOCH0)
+                      epoch0=args.epoch0 if args.epoch0 is not None else EPOCH0,
+                      follow_camera_rate=args.follow_cameras)
     t = time.time()
     info = write_bag(run, out, opts)
     info["wall_time_s"] = round(time.time() - t, 1)
@@ -103,6 +105,16 @@ def cmd_eval(args) -> int:
     return 0
 
 
+def cmd_colour_eval(args) -> int:
+    from .colour_eval import colour_eval
+
+    r = colour_eval(RunDir(args.run), Path(args.session), args.variant, args.name)
+    print(f"{r['views']} views: coverage {r['coverage_pct']:.1f} %, PSNR {r['psnr_db']:.2f} dB "
+          f"(all surface {r['psnr_all_db']:.2f} dB), detail {r['detail']:.0f} (true {r['detail_true']:.0f}), "
+          f"map points coloured {r['points_coloured_pct']:.1f} %")
+    return 0
+
+
 def cmd_gtmap(args) -> int:
     from .eval import export_gt_map
 
@@ -135,6 +147,8 @@ def main(argv=None) -> int:
     p.add_argument("--ring-bias-mm", type=float, default=0.0,
                    help="Airy: std of a per-ring range error; the truth goes to RUN/ring_bias_truth.json")
     p.add_argument("--overwrite", action="store_true")
+    p.add_argument("--follow-cameras", type=float, default=0.0, metavar="HZ",
+                   help="record all sensors at once: take camera frames as the renderer writes them at HZ")
     p.set_defaults(func=cmd_bag)
 
     p = sub.add_parser("eval", help="evaluate a stack run against ground truth")
@@ -147,6 +161,13 @@ def main(argv=None) -> int:
     p.add_argument("--diff", default=None,
                    help="dtp diff dir whose reference is this session; exported to world frame")
     p.set_defaults(func=cmd_eval)
+
+    p = sub.add_parser("colour-eval", help="score a session's colour against RUN/eval_views (render_views.py)")
+    p.add_argument("run")
+    p.add_argument("--session", required=True)
+    p.add_argument("--variant", default="room")
+    p.add_argument("--name", default="colour_eval", help="output SESSION/products/<name>.json/.jpg")
+    p.set_defaults(func=cmd_colour_eval)
 
     p = sub.add_parser("gtmap", help="export the noise-free map the device would see")
     p.add_argument("run")

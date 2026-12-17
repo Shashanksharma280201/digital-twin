@@ -8,6 +8,7 @@ sim/blender/addon/      DT Live add-on: shows the twin being built, live, from R
 sim/dt_sim/             Python 3.10: LiDAR/IMU/camera simulation -> driver-native MCAP bags; evaluation vs ground truth
 ros2_ws/src/dt_blender_bridge   ROS 2 node streaming pose + growing map + ground truth to Blender (TCP)
 sim/run_demo.sh         the whole loop in one command
+sim/run_room.sh         camera-layout test: furnished room, Mid-360 upright, 1 vs 2 cameras
 ```
 
 ## How the pieces talk
@@ -40,6 +41,50 @@ DT_WS=$PWD/ros2_ws DT_VENV=$VIRTUAL_ENV ./sim/run_demo.sh --skip-blender --skip-
 | `session_day2/products/diff/summary.json` | Change-detection clusters |
 
 `eval_*.json` holds two map scores: `map` (aligned by the path alone) and `map_surface` (fitted to the true surfaces: shape error, completeness, scale, virtual tape measure). Use `map_surface` to judge a map.
+
+## Repeated walks: one site map, updated after every run
+
+The three machines (all on one computer for now): the handheld records, the GPU server post-processes,
+any browser shows the twin.
+
+1. **Record.** Cameras, LiDAR and IMU are recorded in one pass, as the device does: the Blender
+   renderer and `dt_sim bag --follow-cameras HZ` run together, and the bag takes each camera frame
+   as it is written (`record` stage in `run_revisit.sh` / `run_room.sh`).
+2. **Process** the walk (`scripts/process_session.sh`).
+3. **Update the site** (`sim/site_update.sh SITE RUN [--init FIRST_RUN] [--changes day2|day3]`):
+   `dtp site add` merges the walk into the latest version and writes the next one (`SITE/v002`, ...),
+   then builds that version's web tiles. Only changed tiles get new bytes.
+4. **View** it: `python3 digital-twin-webapp/server/app.py --site SITE`. The page's "Site progress"
+   card lists the runs. Pick a run to see the site after it, or replay its walk.
+
+Every few runs (or overnight), add `--consolidate`. It fuses every walk so far into one mesh, textured from
+the newest walk's camera images first and then the older walks' for what that walk missed, and saves it
+as one more version. This is the "more detail every run" pass; `sim/site_eval.py SITE` scores each version
+against the sim's true surface.
+
+The house world has later states for testing: `DT_HOUSE_STATE=day2` and `day3` (`house.py`,
+`DAY2_CHANGES` / `DAY3_CHANGES`).
+
+```bash
+sim/run_revisit.sh --state day2 --seed 4      # walk 2 on the changed site
+sim/site_update.sh ~/dt_data/sim/house/site ~/dt_data/sim/house_day2 --init ~/dt_data/sim/house --changes day2
+sim/run_revisit.sh --state day3 --seed 5      # walk 3
+sim/site_update.sh ~/dt_data/sim/house/site ~/dt_data/sim/house_day3 --changes day3
+```
+
+## Camera-layout test in a room
+```bash
+sim/run_room.sh                       # ~/dt_data/sim/room2cam
+sim/run_room.sh --layouts "front left45,right45"
+```
+A furnished 7 x 5.5 m room (`blender/room.py`, detailed procedural textures) scanned on a 67 s walk
+(two laps around the table) with the Mid-360 upright, as on the real rig, and three cameras: the ZED
+in front and two modules turned 45 deg left and right (`gen_device.py --mount upright --side-cameras`).
+All cameras are rendered on the same walk and go into one bag, each on its own topic (rig `cameras`
+list). The LiDAR is processed once; texture and colour are then redone per layout with
+`dtp texture/colorize --cameras ...`, so only the cameras differ. `render_views.py` renders 40
+ground-truth views from random viewpoints, and `dt_sim colour-eval` scores each layout against them:
+coverage (share of each view that got camera colour), PSNR and detail.
 
 ## Watch it live in Blender
 ```bash
