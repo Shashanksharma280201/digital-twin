@@ -17,7 +17,13 @@ python3 tools/build_tiles.py ~/dt_data/sim/house/session/products ~/dt_data/sim/
 python3 server/app.py --run ~/dt_data/sim/house --port 8090     # open http://localhost:8090
 ```
 
-Uses system python3 (open3d, fast_simplification, scipy, PIL, fastapi, uvicorn, opencv) and Node 22.
+Uses system python3 (open3d, fast_simplification, scipy, PIL, fastapi, uvicorn, opencv) and Node 22
+(the Vite build fails on Node 18).
+
+Detail levels: root (12 cm triangles) for the whole site, mid (5 cm, 8 m columns) at medium range, and
+the full 2 cm mesh (4 m columns) close up. Coarse levels carry their texture baked from the full mesh.
+URL options: `?error=4` (default; pixels of error allowed before loading finer tiles, raise to 6-8 on
+weak devices), `?sky=0` (dark background and grid instead of sky, ground and haze), `?cacheMB=600`.
 Modes: Map, Follow robot, Robot camera (simulator frame and browser render side by side, optional overlay).
 "Add goal" + click places mission goals (stored on the server, shared by all open browsers).
 

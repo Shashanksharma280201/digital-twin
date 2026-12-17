@@ -113,14 +113,18 @@ class LiveMap:
                 leaves.append(l)
             box = _union(m1["boundingVolume"]["box"], m2["boundingVolume"]["box"]) if m1 and m2 else \
                 (m1 or m2)["boundingVolume"]["box"]
-            node = {"boundingVolume": {"box": box}, "geometricError": (m1 or m2)["geometricError"],
+            # The two versions may come from different tilers: keep the larger error, so the viewer
+            # never holds a coarse tile closer than its own detail allows.
+            err = max(m["geometricError"] for m in (m1, m2) if m)
+            node = {"boundingVolume": {"box": box}, "geometricError": err,
                     "refine": "REPLACE", "children": leaves}
             if src is not None:
                 node["content"] = {"uri": self.prefix[pick(uri)] + uri}
             children.append(node)
         root = {"boundingVolume": {"box": _union(self.v1["root"]["boundingVolume"]["box"],
                                                   self.v2["root"]["boundingVolume"]["box"])},
-                "geometricError": self.v1["root"]["geometricError"], "refine": "REPLACE",
+                "geometricError": max(self.v1["root"]["geometricError"], self.v2["root"]["geometricError"]),
+                "refine": "REPLACE",
                 "content": {"uri": self.prefix[pick("root.glb")] + "root.glb"}, "children": children}
         return {"asset": self.v1["asset"], "geometricError": self.v1["geometricError"], "root": root}
 

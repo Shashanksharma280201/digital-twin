@@ -5,9 +5,11 @@ Runs on the processing server. The browser then downloads only the tiles it need
 current view, at the detail the view needs, instead of the whole 600 MB model.
 
 Levels (REPLACE refinement):
-  root  whole site, simplified, vertex colours             (always loaded, ~1-3 MB)
-  mid   MID x MID m columns, simplified, vertex colours    (loaded at room distance)
-  leaf  LEAF x LEAF m columns, full mesh, image texture    (loaded close up)
+  root  whole site, 12 cm vertex clustering, baked texture   (always loaded, ~7 MB)
+  mid   MID x MID m columns, 5 cm clustering, baked texture (loaded at medium range)
+  leaf  LEAF x LEAF m columns, full mesh, image texture      (loaded close up)
+Each tile's geometricError is its triangle size, so the viewer switches to finer tiles before
+a coarse triangle covers more than its error target on screen.
 
 Leaf textures reuse the pipeline's atlas cells: every triangle owns a cell x cell square, so a
 tile's atlas is built by copying its triangles' cells, with no rebaking.
@@ -282,9 +284,9 @@ def main():
     ap.add_argument("out", type=Path)
     ap.add_argument("--leaf", type=float, default=4.0, help="leaf column size, m")
     ap.add_argument("--mid", type=float, default=8.0, help="mid column size, m")
-    ap.add_argument("--root-voxel", type=float, default=0.15, help="root tile: triangle size, m (textured)")
+    ap.add_argument("--root-voxel", type=float, default=0.12, help="root tile: triangle size, m (textured)")
     ap.add_argument("--root-cell", type=int, default=4, help="root tile: texels per triangle cell")
-    ap.add_argument("--mid-voxel", type=float, default=0.08, help="mid tiles: triangle size, m (textured)")
+    ap.add_argument("--mid-voxel", type=float, default=0.05, help="mid tiles: triangle size, m (textured)")
     ap.add_argument("--mid-cell", type=int, default=6, help="mid tiles: texels per triangle cell")
     ap.add_argument("--jpeg", type=int, default=88)
     ap.add_argument("--level-from", type=Path, default=None,

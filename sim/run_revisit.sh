@@ -3,24 +3,26 @@
 # (house.py DAY2_CHANGES: material used up, things moved, a new stack). Records and processes the
 # second walk exactly like the first, then `dtp update` merges it into the first walk's twin.
 #
-#   RECORD (sim)  world (DT_HOUSE_STATE=day2), device copied from the base run, walk (same route,
-#                 another seed), record (cameras + LiDAR + IMU at once, like the device), replay
+#   RECORD (sim)  world (DT_HOUSE_STATE=day2), device copied from the base run, walk (a new random
+#                 route each walk), record (cameras + LiDAR + IMU at once, like the device), replay
 #                 (bridge + FAST-LIO)
 #   PROCESS       scripts/process_session.sh on the new session
 #   UPDATE        dtp update BASE_SESSION NEW_SESSION -> BASE/updates/<name>
 #
-# Usage: sim/run_revisit.sh [--state day2|day3] [--base RUN] [--run DIR] [--cam-rate 5] [--seed 4]
+# Usage: sim/run_revisit.sh [--state day2|day3] [--base RUN] [--run DIR] [--cam-rate 5] [--seed N] [--route tour]
+#   Each walk takes a new random route unless --seed (repeat a route) or --route tour (fixed tour).
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/.." && pwd)"
 
-base="${DT_DATA:-$HOME/dt_data}/sim/house"; run=""; cam_rate=5; seed=4; rate=1.0; state=day2
+base="${DT_DATA:-$HOME/dt_data}/sim/house"; run=""; cam_rate=5; seed=""; rate=1.0; state=day2
 while [ $# -gt 0 ]; do
   case "$1" in
     --base) base="$2"; shift ;;
     --run) run="$2"; shift ;;
     --cam-rate) cam_rate="$2"; shift ;;
     --seed) seed="$2"; shift ;;
+    --route) route="$2"; shift ;;
     --state) state="$2"; shift ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
@@ -80,7 +82,7 @@ copy_device() {
 echo "[revisit] base $base -> run $run"
 [ -f "$run/world/mesh_$variant.npz" ] || stage world "$BL" gen_world.py --out "$run" --variant "$variant"
 [ -f "$run/rig_sim.yaml" ] || stage device copy_device
-[ -f "$run/trajectory.csv" ] || stage walk "$BL" walk.py --out "$run" --variant "$variant" --seed "$seed"
+[ -f "$run/trajectory.csv" ] || stage walk "$BL" walk.py --out "$run" --variant "$variant" --route "${route:-random}" ${seed:+--seed "$seed"}
 record() {  # the handheld device: cameras, LiDAR and IMU recorded at once into one time-ordered bag
   "$BL" render_cams.py --out "$run" --variant "$variant" --rate "$cam_rate" --samples 16 \
     >"$run/logs/record_cameras.log" 2>&1 &

@@ -271,7 +271,182 @@ def floor_below(bvh, x, y, z_hint):
     return hit[0].z if hit[0] is not None else z_hint
 
 
-def generate_house(seed, bvh, speed=0.35, stair_speed=0.25):
+# Random routes (walk.py --route random): the operator wanders the house differently every walk.
+GRID = 0.1                      # free-space grid cell (m)
+FLOORS = (0.0, 3.0)             # ground floor, first floor (house.H1)
+INSIDE = (0.35, 9.65, 0.35, 7.65)
+STAIR_UP = [(1.5, 0.66), (0.73, 0.66), (0.73, 1.1), (0.73, 3.0), (0.73, 5.0), (0.73, 5.9)]
+STAIR_FOOT = (2.4, 0.85)        # ground-floor end of the stair approach
+STAIR_HEAD = (1.35, 6.5)        # first-floor end
+
+
+def free_space(bvh, floor_z, stair_zone, free_d=0.40, step_tol=0.08, pad=0.35):
+    """Walkable cells of one floor: flat floor at ``floor_z`` under the cell and around it (nothing
+    lying there), and nothing within ``free_d`` of the device (1.25 m) or the arm (0.85 m)."""
+    x0, x1, y0, y1 = INSIDE
+    xs = np.arange(x0, x1 + 1e-6, GRID)
+    ys = np.arange(y0, y1 + 1e-6, GRID)
+    clear = np.zeros((len(xs), len(ys)))
+    flat = np.zeros((len(xs), len(ys)), bool)
+    zx0, zx1, zy0, zy1 = stair_zone
+    for i, x in enumerate(xs):
+        for j, y in enumerate(ys):
+            if zx0 - 0.2 < x < zx1 + 0.2 and zy0 < y < zy1:
+                continue
+            hit = bvh.ray_cast(Vector((x, y, floor_z + 1.0)), Vector((0, 0, -1)), 1.3)
+            if hit[0] is None or abs(hit[0].z - floor_z) > step_tol:
+                continue
+            flat[i, j] = True
+            d = min(bvh.find_nearest(Vector((x, y, floor_z + h)), 2.0)[3] or 2.0 for h in (HOLD_HEIGHT, 0.85))
+            clear[i, j] = d
+    # Anything on the floor (bricks, bags, piles) blocks a radius around it: the operator's feet.
+    r = int(round(pad / GRID))
+    blocked = ~flat
+    grown = blocked.copy()
+    for di in range(-r, r + 1):
+        for dj in range(-r, r + 1):
+            if di * di + dj * dj <= r * r:
+                grown |= np.roll(np.roll(blocked, di, 0), dj, 1)
+    clear[grown] = 0.0
+    clear[clear < free_d] = 0.0
+    return xs, ys, clear
+
+
+def _cell(xs, ys, p):
+    return int(round((p[0] - xs[0]) / GRID)), int(round((p[1] - ys[0]) / GRID))
+
+
+def _nearest_free(clear, c):
+    free = np.argwhere(clear > 0)
+    k = np.argmin(((free - np.array(c)) ** 2).sum(1))
+    return tuple(free[k])
+
+
+def _reachable(clear, start):
+    seen = np.zeros(clear.shape, bool)
+    stack = [start]
+    seen[start] = True
+    while stack:
+        i, j = stack.pop()
+        for di, dj in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            a, b = i + di, j + dj
+            if 0 <= a < clear.shape[0] and 0 <= b < clear.shape[1] and not seen[a, b] and clear[a, b] > 0:
+                seen[a, b] = True
+                stack.append((a, b))
+    return seen
+
+
+def astar(clear, a, b):
+    """8-connected A* that prefers the middle of corridors and doorways (cost rises near walls)."""
+    import heapq
+    pen = 1.0 + 3.0 * np.clip(0.9 - clear, 0, None)
+    best = {a: 0.0}
+    prev = {}
+    heap = [(0.0, a)]
+    while heap:
+        _, c = heapq.heappop(heap)
+        if c == b:
+            break
+        for di in (-1, 0, 1):
+            for dj in (-1, 0, 1):
+                if not di and not dj:
+                    continue
+                n = (c[0] + di, c[1] + dj)
+                if not (0 <= n[0] < clear.shape[0] and 0 <= n[1] < clear.shape[1]) or clear[n] <= 0:
+                    continue
+                g = best[c] + math.hypot(di, dj) * pen[n]
+                if g < best.get(n, 1e18):
+                    best[n] = g
+                    prev[n] = c
+                    heapq.heappush(heap, (g + math.hypot(n[0] - b[0], n[1] - b[1]), n))
+    path = [b]
+    while path[-1] != a:
+        path.append(prev[path[-1]])
+    return path[::-1]
+
+
+def _pick_goals(rng, clear, reach, n, comfy=0.55):
+    """``n`` goals spread over the floor: each new goal is drawn from the cells farthest from the
+    ones already chosen (top third, at random), so every room gets visited but never the same way."""
+    cand = np.argwhere(reach & (clear >= comfy))
+    if len(cand) == 0:
+        cand = np.argwhere(reach)
+    goals = [cand[rng.integers(len(cand))]]
+    for _ in range(n - 1):
+        d = np.min([((cand - g) ** 2).sum(1) for g in goals], axis=0)
+        top = np.argsort(d)[-max(1, len(cand) // 3):]
+        goals.append(cand[rng.choice(top)])
+    return [tuple(g) for g in goals]
+
+
+def _order(rng, start, goals):
+    """Greedy nearest-next with a random pick among the 2 nearest: short, but different each walk."""
+    left, out, cur = list(goals), [], start
+    while left:
+        d = [math.dist(cur, g) for g in left]
+        k = np.argsort(d)[:2]
+        g = left.pop(int(rng.choice(k)) if len(k) > 1 and rng.random() < 0.35 else int(k[0]))
+        out.append(g)
+        cur = g
+    return out
+
+
+def random_tour(seed, bvh, stair_zone):
+    """A HOUSE_TOUR-style route (points + ("spin", s)) drawn at random: random start in the house,
+    random rooms and spots on both floors in a random order, random 360 deg stops, the stairs up
+    and down, and back to the start (loop closure). Seeded, so a walk can be reproduced."""
+    rng = np.random.default_rng(seed)
+    grids = []
+    for fz in FLOORS:
+        xs, ys, clear = free_space(bvh, fz, stair_zone)
+        grids.append((xs, ys, clear))
+    xs0, ys0, c0 = grids[0]
+    xs1, ys1, c1 = grids[1]
+    foot = _nearest_free(c0, _cell(xs0, ys0, STAIR_FOOT))
+    head = _nearest_free(c1, _cell(xs1, ys1, STAIR_HEAD))
+    reach0, reach1 = _reachable(c0, foot), _reachable(c1, head)
+    cand0 = np.argwhere(reach0 & (c0 >= 0.55))
+    start = tuple(cand0[rng.integers(len(cand0))])
+    g0 = _order(rng, start, _pick_goals(rng, c0, reach0, int(rng.integers(6, 9))))
+    g1 = _order(rng, head, _pick_goals(rng, c1, reach1, int(rng.integers(5, 8))))
+    cut = int(rng.integers(1, len(g0)))        # some ground-floor spots before going up, the rest after
+    spin_at = set(rng.choice(len(g0) + len(g1), size=int(rng.integers(4, 7)), replace=False).tolist())
+
+    def leg(grid, stops, a, idx0):
+        xs, ys, clear = grid
+        pts, cur = [], a
+        for k, g in enumerate(stops):
+            cells = astar(clear, cur, g)
+            pts += [(round(xs[i], 3), round(ys[j], 3)) for i, j in cells[1:]][::3] + [(xs[g[0]], ys[g[1]])]
+            if idx0 + k in spin_at:
+                pts.append(("spin", float(rng.uniform(12.0, 17.0))))
+            cur = g
+        return pts, cur
+
+    tour = [(xs0[start[0]], ys0[start[1]])]
+    p, cur = leg(grids[0], g0[:cut], start, 0)
+    tour += p
+    p, _ = leg(grids[0], [foot], cur, -99)
+    tour += p + [STAIR_FOOT] + STAIR_UP + [STAIR_HEAD]
+    p, cur = leg(grids[1], g1, head, len(g0))
+    tour += p
+    p, _ = leg(grids[1], [head], cur, -99)
+    tour += p + [STAIR_HEAD] + STAIR_UP[::-1] + [STAIR_FOOT]
+    p, cur = leg(grids[0], g0[cut:], foot, cut)
+    tour += p
+    p, _ = leg(grids[0], [start], cur, -99)
+    tour += p
+    # Drop consecutive duplicates (a smoothing spline cannot take zero-length segments).
+    out = []
+    for item in tour:
+        if out and not isinstance(item[0], str) and not isinstance(out[-1][0], str) and math.dist(item, out[-1]) < 1e-3:
+            continue
+        out.append(item)
+    return out, {"start": [float(xs0[start[0]]), float(ys0[start[1]])],
+                 "goals_ground": len(g0), "goals_first": len(g1), "spins": len(spin_at)}
+
+
+def generate_house(seed, bvh, speed=0.35, stair_speed=0.25, tour=None):
     """Full-coverage scan of the two-storey house (house.HOUSE_TOUR): every room on both floors,
     up and down the stairs, back to the start for loop closure.
 
@@ -283,7 +458,7 @@ def generate_house(seed, bvh, speed=0.35, stair_speed=0.25):
     import house
     rng = np.random.default_rng(seed)
     pts, spins = [], {}
-    for item in house.HOUSE_TOUR:
+    for item in (tour or house.HOUSE_TOUR):
         if isinstance(item[0], str):
             spins[len(pts) - 1] = float(item[1])
         else:
@@ -477,19 +652,35 @@ def main():
         p.add_argument("--variant", default="day1", choices=["day1", "day2", "pillar", "room", "house"]),
         p.add_argument("--duration", type=float, default=90.0),
         p.add_argument("--speed", type=float, default=0.3, help="pillar orbit walking speed (m/s)"),
-        p.add_argument("--seed", type=int, default=3),
+        p.add_argument("--seed", type=int, default=None,
+                       help="random seed; default: a new one every walk (saved in walk.json)"),
+        p.add_argument("--route", default="random", choices=["random", "tour"],
+                       help="house: a new random route every walk (random) or the fixed HOUSE_TOUR"),
         p.add_argument("--pattern", default="loops", choices=["loops", "full"],
                        help="room: 2 level laps (loops) or full floor-to-ceiling coverage (full)"),
         p.add_argument("--no-preview", action="store_true"),
     ))
     run = C.run_dir(args.out)
     t0 = time.time()
+    if args.seed is None:
+        args.seed = int.from_bytes(__import__("os").urandom(4), "little") % 1_000_000
+    meta = {"variant": args.variant, "seed": args.seed}
     if args.variant == "pillar":
         bvhs = {"pillar": world_bvh(run, "pillar")}
         t, xyz, q, L, v, args.duration = generate_orbit(args.seed, args.speed)
     elif args.variant == "house":
+        import house
         bvhs = {"house": world_bvh(run, "house")}
-        t, xyz, q, L, v, args.duration, floor = generate_house(args.seed, bvhs["house"])
+        tries = 1 if args.route == "tour" else 6
+        for k in range(tries):
+            seed = args.seed + 7919 * k
+            tour, info = (None, {}) if args.route == "tour" else random_tour(seed, bvhs["house"], house.STAIR_ZONE)
+            t, xyz, q, L, v, args.duration, floor = generate_house(seed, bvhs["house"], tour=tour)
+            bad = check_clearance(bvhs, xyz, floor)
+            if not bad or k == tries - 1:
+                break
+            print(f"[walk] route seed {seed}: {len(bad)} clearance violations, drawing another route")
+        meta.update(route=args.route, route_seed=seed, **info)
     elif args.variant == "room":
         bvhs = {"room": world_bvh(run, "room")}
         gen = generate_room_full if args.pattern == "full" else generate_room
@@ -497,7 +688,8 @@ def main():
     else:
         bvhs = {v: world_bvh(run, v) for v in ("day1", "day2") if (run / "world" / f"mesh_{v}.npz").exists()}
         t, xyz, q, L, v = generate(args.duration, args.seed, bvhs[args.variant])
-    bad = check_clearance(bvhs, xyz, floor if args.variant == "house" else None)
+    if args.variant != "house":
+        bad = check_clearance(bvhs, xyz, None)
     if bad:
         for b in bad[:20]:
             print("[walk] clearance violation", b)
@@ -508,6 +700,8 @@ def main():
             f.write(f"{t[i]:.3f},{xyz[i, 0]:.8f},{xyz[i, 1]:.8f},{xyz[i, 2]:.8f},"
                     f"{q[i, 0]:.10f},{q[i, 1]:.10f},{q[i, 2]:.10f},{q[i, 3]:.10f}\n")
     gap = np.linalg.norm(xyz[-1] - xyz[0])
+    meta.update(length_m=round(float(L), 1), duration_s=round(float(args.duration), 1))
+    (run / "walk.json").write_text(__import__("json").dumps(meta, indent=1))
     print(f"[walk] {L:.1f} m at {v:.2f} m/s, {args.duration:.0f}s, start-end gap {gap:.2f} m, "
           f"checked against {sorted(bvhs)} -> {run / 'trajectory.csv'}")
     if not args.no_preview:

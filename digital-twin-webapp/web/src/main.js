@@ -37,8 +37,31 @@ controls.dampingFactor = 0.12;
 controls.screenSpacePanning = true;
 controls.maxPolarAngle = Math.PI * 0.495;
 
+// Surroundings: a daylight sky, open ground beyond the scanned area and a light distance haze, so
+// the site reads like a place rather than a model in a void. ?sky=0 gives the plain dark grid.
+const skyOn = params.get('sky') !== '0';
 const grid = new THREE.GridHelper(80, 80, 0x2a3034, 0x1f2427);
-scene.add(grid);
+let sky = null, ground = null;
+if (skyOn) {
+  const horizon = new THREE.Color(0xd9e2ea);
+  sky = new THREE.Mesh(new THREE.SphereGeometry(350, 32, 16), new THREE.ShaderMaterial({
+    side: THREE.BackSide, depthWrite: false, fog: false,
+    uniforms: { top: { value: new THREE.Color(0x5b8fcf) }, horizon: { value: horizon }, below: { value: new THREE.Color(0xa59c8c) } },
+    vertexShader: 'varying vec3 vDir; void main() { vDir = normalize(position); gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0); }',
+    fragmentShader: `uniform vec3 top; uniform vec3 horizon; uniform vec3 below; varying vec3 vDir;
+      void main() { float h = vDir.y; vec3 c = h > 0.0 ? mix(horizon, top, pow(min(h * 1.6, 1.0), 0.7)) : mix(horizon, below, min(-h * 6.0, 1.0));
+        gl_FragColor = vec4(c, 1.0); }`,
+  }));
+  sky.renderOrder = -1;
+  scene.add(sky);
+  ground = new THREE.Mesh(new THREE.CircleGeometry(340, 64), new THREE.MeshBasicMaterial({ color: 0x8f8574 }));
+  ground.rotation.x = -Math.PI / 2;
+  scene.add(ground);
+  scene.fog = new THREE.Fog(horizon, 90, 330);
+  renderer.setClearColor(horizon);
+} else {
+  scene.add(grid);
+}
 
 // ---------------------------------------------------------------- tiles
 let dirty = true;
@@ -48,7 +71,7 @@ const markDirty = () => { dirty = true; };
 // drawn its first view, so nothing blinks; tiles that did not change come from the browser cache.
 function makeTiles(version) {
   const t = new TilesRenderer(`${params.get('tileset') || '/tiles/tileset.json'}?v=${version}`);
-  t.errorTarget = Number(params.get('error') || 6); // pixels of geometric error allowed on screen
+  t.errorTarget = Number(params.get('error') || 4); // pixels of geometric error allowed on screen
   t.lruCache.maxBytesSize = Number(params.get('cacheMB') || 600) * 1e6;
   t.setCamera(camera);
   if (renderer.domElement.width) t.setResolutionFromRenderer(camera, renderer);
@@ -88,6 +111,7 @@ fetch('/tiles/meta.json').then((r) => r.json()).then((m) => {
   controls.target.set(c.x, floor, c.z);
   camera.position.set(c.x - size * 0.55, floor + size * 0.6, c.z + size * 0.55);
   grid.position.y = floor - 0.02;
+  if (ground) ground.position.set(c.x, floor - 0.22, c.z); // just under the scanned outside ground
   controls.update();
   markDirty();
 });
@@ -508,6 +532,7 @@ function frame(now) {
   if (!dirty) return;
   dirty = false;
   const t0 = performance.now();
+  if (sky) sky.position.copy(camera.position);
   renderer.render(scene, camera);
   stats.renderMs = performance.now() - t0;
   stats.frames++; lastRender = now;

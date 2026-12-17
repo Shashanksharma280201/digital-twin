@@ -65,10 +65,17 @@ against the sim's true surface.
 The house world has later states for testing: `DT_HOUSE_STATE=day2` and `day3` (`house.py`,
 `DAY2_CHANGES` / `DAY3_CHANGES`).
 
+Every house walk takes a new random route (`walk.py --route random`, the default). It starts at a random
+spot, visits random places spread over both floors in a random order, turns on the spot at 4 to 6 random
+stops, goes up and down the stairs, and ends where it started. Routes are planned on a free-space grid
+of each floor, kept 0.4 m from walls and clear of anything lying on the floor, and checked for
+collisions; a route that fails is redrawn. The seed and route are saved in `RUN/walk.json`. Use `--seed N`
+to repeat a route and `--route tour` for the fixed `house.HOUSE_TOUR`.
+
 ```bash
-sim/run_revisit.sh --state day2 --seed 4      # walk 2 on the changed site
+sim/run_revisit.sh --state day2               # walk 2 on the changed site (new random route)
 sim/site_update.sh ~/dt_data/sim/house/site ~/dt_data/sim/house_day2 --init ~/dt_data/sim/house --changes day2
-sim/run_revisit.sh --state day3 --seed 5      # walk 3
+sim/run_revisit.sh --state day3               # walk 3
 sim/site_update.sh ~/dt_data/sim/house/site ~/dt_data/sim/house_day3 --changes day3
 ```
 
